@@ -18,7 +18,7 @@ function event() {
   };
 }
 
-function startWorker(stored = [], mode = "photos") {
+function startWorker(stored = [], mode = "photos", archive = async () => {}) {
   let jobs = structuredClone(stored);
   let alarm;
   const imports = [];
@@ -69,8 +69,9 @@ function startWorker(stored = [], mode = "photos") {
       sendMessage: async (tabId, message, target) => { notices.push({ tabId, message, target }); }
     }
   };
-  const api = runInNewContext(urlUtils + "\n" + queue + "\n({ enqueuePhoto, retryPhoto })", {
+  const api = runInNewContext(urlUtils + "\n" + queue + "\n({ enqueuePhoto, retryPhoto, retryFailedPhotos })", {
     chrome,
+    CutGalleryStore: { archive },
     crypto: { randomUUID },
     DEFAULT_OPTIONS: options,
     HOST_NAME: "test",
@@ -84,6 +85,7 @@ function startWorker(stored = [], mode = "photos") {
     jobs: () => jobs,
     enqueue: (id) => api.enqueuePhoto(photoUrl(id), pageUrl, origin),
     retry: api.retryPhoto,
+    retryFailed: api.retryFailedPhotos,
     completeDownload(id) {
       downloads.get(id).state = "complete";
       changed.emit({ id, state: { current: "complete" } });
@@ -163,4 +165,77 @@ test("a new worker preserves pending jobs and flags an unconfirmed Photos import
   assert.equal(restarted.jobs()[0].status, "uncertain");
   assert.match(restarted.imports[0].payload.url, /after-restart/);
   assert.equal(restarted.notices.length, 0);
+});
+
+test("batch retry queues failures once, keeps original albums and skips pending duplicates", async () => {
+  const destination = { mode: "photos", albumId: "original", albumName: "Original" };
+  function record(id, status, mediaKey = id, target = destination) {
+    return {
+      id, status, mediaKey, destination: target,
+      url: photoUrl(id), filename: `${id}.jpg`,
+      createdAt: 1, updatedAt: 1, retries: 0,
+      ...(status === "failed" && { error: "Network error", downloadId: 10, startedAt: 1 })
+    };
+  }
+  const worker = startWorker([
+    record("failed-a", "failed", "a"),
+    record("already-queued", "queued", "b"),
+    record("failed-b", "failed", "b"),
+    record("failed-a-again", "failed", "a"),
+    record("failed-other-album", "failed", "a", { ...destination, albumId: "other" }),
+    record("uncertain", "uncertain"),
+    record("successful", "success")
+  ]);
+
+  const [first, repeated] = await Promise.all([worker.retryFailed(), worker.retryFailed()]);
+  assert.equal(first.retriedCount, 2);
+  assert.equal(first.skippedCount, 2);
+  assert.equal(repeated.retriedCount, 0);
+  await waitFor(() => worker.imports.length === 1);
+  assert.match(worker.imports[0].payload.url, /already-queued/);
+  assert.deepEqual(worker.jobs().filter((job) => job.status === "queued").map((job) => job.id),
+    ["failed-a", "failed-other-album"]);
+  for (const job of worker.jobs().filter((job) => job.status === "queued")) {
+    assert.equal(job.retries, 1);
+    assert.equal(job.error, undefined);
+    assert.equal(job.downloadId, undefined);
+    assert.equal(job.startedAt, undefined);
+  }
+  assert.equal(worker.jobs().find((job) => job.id === "uncertain").status, "uncertain");
+  assert.equal(worker.jobs().find((job) => job.id === "successful").status, "success");
+  assert.equal(worker.jobs().filter((job) => job.status === "failed").length, 2);
+
+  worker.imports[0].reply({ ok: true, imported: true });
+  await waitFor(() => worker.imports.length === 2);
+  assert.equal(worker.imports[1].payload.albumId, "original");
+  worker.imports[1].reply({ ok: true, imported: true });
+  await waitFor(() => worker.imports.length === 3);
+  assert.equal(worker.imports[2].payload.albumId, "other");
+  worker.imports[2].reply({ ok: true, imported: true });
+  await waitFor(() => worker.jobs().filter((job) => job.status === "success").length === 4);
+});
+
+test("saving a 101st photo archives the oldest success before trimming the popup history", async () => {
+  const existing = Array.from({ length: 100 }, (_, i) => ({
+    id: `saved-${i}`, status: "success", updatedAt: i + 1, thumbnail: photoUrl(`old-${i}`)
+  }));
+  let finishArchive;
+  let archived;
+  const worker = startWorker(existing, "photos", (records) => {
+    archived = records;
+    return new Promise((resolve) => { finishArchive = resolve; });
+  });
+  const { jobId } = await worker.enqueue("newest");
+  await waitFor(() => worker.imports.length === 1);
+  worker.imports[0].reply({ ok: true, imported: true });
+  await waitFor(() => Boolean(finishArchive));
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].id, "saved-0");
+  assert.equal(archived[0].thumbnail, photoUrl("old-0"));
+  assert.equal(worker.jobs().some((job) => job.id === "saved-0"), true);
+
+  finishArchive();
+  await waitFor(() => worker.jobs().find((job) => job.id === jobId)?.status === "success");
+  assert.equal(worker.jobs().length, 100);
+  assert.equal(worker.jobs().some((job) => job.id === "saved-0"), false);
 });

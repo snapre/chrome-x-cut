@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>图片图库 · Social Photo Saver</title>
+  <link rel="stylesheet" href="gallery.css">
+  <script src="gallery-store.js" defer></script>
+  <script src="gallery.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-heading">
+      <div>
+        <h1>图片图库</h1>
+        <p id="result" class="result" role="status"></p>
+      </div>
+      <div class="gallery-filters">
+        <fieldset class="sources">
+          <legend class="sr-only">来源</legend>
+          <label><input type="radio" name="source" value="" checked><span>全部来源</span></label>
+          <label><input type="radio" name="source" value="x"><span>X</span></label>
+          <label><input type="radio" name="source" value="threads"><span>Threads</span></label>
+          <label><input type="radio" name="source" value="instagram"><span>Instagram</span></label>
+        </fieldset>
+        <label class="date-filter">
+          <span class="sr-only">保存日期</span>
+          <span class="calendar-icon" aria-hidden="true"></span>
+          <select id="date"><option value="">全部日期</option></select>
+        </label>
+      </div>
+    </header>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <div id="gallery" aria-label="已保存图片"></div>
+    <div id="empty" class="empty" hidden>
+      <h2 id="emptyTitle"></h2>
+      <p id="emptyText"></p>
+      <button id="reset" class="quiet-button" type="button" hidden>清除筛选</button>
+    </div>
+    <button id="more" class="quiet-button more" type="button" hidden>加载更多</button>
+  </main>
+
+  <dialog id="preview" aria-labelledby="previewTitle">
+    <h2 id="previewTitle" class="sr-only">图片预览</h2>
+    <img id="previewAtmosphere" class="preview-atmosphere" alt="" aria-hidden="true" hidden>
+    <div id="previewStage" class="preview-stage">
+      <button id="togglePreviewControls" class="preview-photo" type="button" aria-label="隐藏预览控件">
+        <span id="previewMedia" class="preview-media"></span>
+      </button>
+    </div>
+    <div class="preview-controls">
+      <header class="preview-top">
+        <p id="previewDate" class="glass preview-caption"></p>
+        <div class="preview-actions">
+          <a id="previewSource" class="glass source-link" target="_blank" rel="noopener noreferrer" hidden>查看原帖 <span aria-hidden="true">↗</span></a>
+          <button id="closePreview" class="glass close-button" type="button" aria-label="关闭预览" autofocus><span class="close-icon" aria-hidden="true"></span></button>
+        </div>
+      </header>
+      <nav class="glass preview-dock" aria-label="图片切换">
+        <button id="prev" type="button" aria-label="上一张"><span class="arrow-icon" aria-hidden="true"></span></button>
+        <span id="previewPosition" class="preview-position" role="status"></span>
+        <button id="next" type="button" aria-label="下一张"><span class="arrow-icon" aria-hidden="true"></span></button>
+      </nav>
+    </div>
+  </dialog>
+</body>
+</html>

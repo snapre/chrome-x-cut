@@ -24,6 +24,7 @@
   const settings = document.getElementById("settings");
   const history = document.getElementById("history");
   const historySummary = document.getElementById("historySummary");
+  const retryFailedButton = document.getElementById("retryFailed");
   const emptyHistory = document.getElementById("emptyHistory");
   const queueKey = "cutJobs";
   const statusLabels = {
@@ -63,6 +64,7 @@
   }).catch((error) => setStatus(`无法读取 Cut 记录：${error.message}`, true));
 
   saveButton.addEventListener("click", saveFromActiveTab);
+  retryFailedButton.addEventListener("click", retryAllFailures);
   modeSelect.addEventListener("change", handleModeChange);
   albumSelect.addEventListener("change", persistOptions);
   refreshAlbumsButton.addEventListener("click", loadAlbums);
@@ -235,9 +237,30 @@
     if (pending) summary.push(`${pending} 张待保存`);
     if (issues) summary.push(`${issues} 张待处理`);
     historySummary.textContent = summary.join(" · ");
+    retryFailedButton.hidden = !jobs.some((job) => job.status === "failed");
     emptyHistory.hidden = jobs.length > 0;
     const sorted = [...jobs].sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
     history.replaceChildren(...sorted.map(createHistoryRow));
+  }
+
+  async function retryAllFailures() {
+    retryFailedButton.disabled = true;
+    setStatus("");
+    try {
+      const result = await sendRuntimeMessage({ type: "X_RETRY_FAILED_PHOTOS" });
+      if (!result?.ok) {
+        throw new Error(result?.error || "未能重新加入队列。");
+      }
+
+      const messages = [];
+      if (result.retriedCount) messages.push(`已将 ${result.retriedCount} 张重新加入队列`);
+      if (result.skippedCount) messages.push(`${result.skippedCount} 张已有相同任务在队列中`);
+      setStatus(messages.length ? `${messages.join("，")}。` : "没有可重试的失败记录。");
+    } catch (error) {
+      setStatus(error.message, true);
+    } finally {
+      retryFailedButton.disabled = false;
+    }
   }
 
   function createHistoryRow(job) {

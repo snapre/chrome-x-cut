@@ -1,4 +1,4 @@
-importScripts("url-utils.js", "save-queue.js");
+importScripts("url-utils.js", "gallery-store.js", "save-queue.js");
 
 const HOST_NAME = "com.codex.x_photo_saver";
 const MENU_ID = "save-social-original-photo";
@@ -69,10 +69,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
     }
     case "X_RETRY_PHOTO":
+    case "X_RETRY_FAILED_PHOTOS":
       if (sender.url !== chrome.runtime.getURL("src/popup.html")) {
         return undefined;
       }
-      request = retryPhoto(message.jobId, message.useCurrentDestination);
+      request = message.type === "X_RETRY_FAILED_PHOTOS" ?
+        retryFailedPhotos() : retryPhoto(message.jobId, message.useCurrentDestination);
       break;
     default:
       return undefined;

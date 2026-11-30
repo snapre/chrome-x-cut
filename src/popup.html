@@ -23,7 +23,23 @@
       h1 {
         font-size: 15px;
         line-height: 1.2;
-        margin: 0 0 12px;
+        margin: 0;
+      }
+
+      .popup-header {
+        align-items: center;
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 12px;
+      }
+
+      .gallery-link {
+        color: light-dark(#145a86, #8cd0ff);
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        text-underline-offset: 3px;
       }
 
       button,
@@ -128,7 +144,8 @@
 
       .history-header h2 {
         font-size: 13px;
-        margin: 0;
+        margin: 0 auto 0 0;
+        white-space: nowrap;
       }
 
       .history-summary, .history-meta, .empty-history {
@@ -240,7 +257,10 @@
     </style>
   </head>
   <body>
-    <h1>Social Photo Saver</h1>
+    <header class="popup-header">
+      <h1>Social Photo Saver</h1>
+      <a class="gallery-link" href="gallery.html" target="_blank" rel="noopener">图片图库 <span aria-hidden="true">↗</span></a>
+    </header>
     <button class="primary" id="save" type="button">
       <span id="saveIcon" aria-hidden="true">↓</span>
       <span id="saveLabel" aria-live="polite">保存当前原图</span>
@@ -252,6 +272,7 @@
       <div class="history-header">
         <h2 id="historyTitle">Cut 记录</h2>
         <span class="history-summary" id="historySummary" role="status"></span>
+        <button class="secondary retry" id="retryFailed" type="button" hidden>重试全部失败</button>
       </div>
       <p class="empty-history" id="emptyHistory">还没有 Cut 记录。</p>
       <ol class="history-list" id="history"></ol>

@@ -34,11 +34,20 @@ function withQueue(operation) {
 }
 
 async function writeQueue(jobs) {
-  // Keep every unfinished or failed job, and retain the latest completed saves.
   const successes = jobs.filter((job) => job.status === "success")
     .sort((a, b) => b.updatedAt - a.updatedAt);
-  const expired = new Set(successes.slice(MAX_SUCCESS_RECORDS).map((job) => job.id));
-  const retained = jobs.filter((job) => !expired.has(job.id));
+  const older = successes.slice(MAX_SUCCESS_RECORDS);
+  let retained = jobs;
+  if (older.length) {
+    try {
+      await CutGalleryStore.archive(older);
+      const archivedIds = new Set(older.map((job) => job.id));
+      retained = jobs.filter((job) => !archivedIds.has(job.id));
+    } catch (error) {
+      // Keep the records in the queue store if the gallery cannot archive them.
+      console.error("Cut gallery archive:", error);
+    }
+  }
   await chrome.storage.local.set({ [QUEUE_KEY]: retained });
   updateQueueBadge(retained);
 }
@@ -148,23 +157,61 @@ async function retryPhoto(jobId, useCurrentDestination) {
       throw new Error("这张图片已在同一保存位置的队列中。");
     }
 
-    // Use the same record and move it to the back of the queue.
-    const retry = {
-      ...job,
-      destination,
-      status: "queued",
-      retries: job.retries + 1,
-      updatedAt: Date.now()
-    };
-    delete retry.error;
-    delete retry.downloadId;
-    delete retry.startedAt;
     await ensureQueueAlarm();
-    await writeQueue([...jobs.filter((item) => item.id !== jobId), retry]);
+    await writeQueue([...jobs.filter((item) => item.id !== jobId), prepareRetry(job, destination)]);
     return { ok: true, jobId };
   });
   wakeQueue();
   return result;
+}
+
+async function retryFailedPhotos() {
+  const result = await withQueue(async (jobs) => {
+    const pending = jobs.filter((job) => job.status === "queued" || job.status === "saving");
+    const retained = [];
+    const retries = [];
+    let skippedCount = 0;
+
+    for (const job of jobs) {
+      if (job.status !== "failed") {
+        retained.push(job);
+        continue;
+      }
+      if (isDuplicate(pending, job.mediaKey, job.destination)) {
+        retained.push(job);
+        skippedCount += 1;
+        continue;
+      }
+
+      const retry = prepareRetry(job);
+      retries.push(retry);
+      pending.push(retry);
+    }
+
+    if (retries.length) {
+      await ensureQueueAlarm();
+      await writeQueue([...retained, ...retries]);
+    }
+    return { ok: true, retriedCount: retries.length, skippedCount };
+  });
+  if (result.retriedCount) {
+    wakeQueue();
+  }
+  return result;
+}
+
+function prepareRetry(job, destination = job.destination) {
+  const retry = {
+    ...job,
+    destination,
+    status: "queued",
+    retries: job.retries + 1,
+    updatedAt: Date.now()
+  };
+  delete retry.error;
+  delete retry.downloadId;
+  delete retry.startedAt;
+  return retry;
 }
 
 function wakeQueue() {
