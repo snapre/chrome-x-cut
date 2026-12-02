@@ -33,11 +33,77 @@ class MediaUrlValidationTests(unittest.TestCase):
             "https://cdninstagram.com.evil.example/photo.jpg",
             "https://evil-fbcdn.net/photo.jpg",
             "https://pbs.twimg.com/profile_images/avatar.jpg",
+            "https://user@pbs.twimg.com/media/photo.jpg",
+            "https://pbs.twimg.com:8443/media/photo.jpg",
         ]
         for url in urls:
             with self.subTest(url=url):
                 with self.assertRaises(ValueError):
                     HOST.validate_url(url)
+
+
+class CurlDownloadTests(unittest.TestCase):
+    url = "https://pbs.twimg.com/media/Gabc123?format=jpg&name=orig"
+
+    @staticmethod
+    def curl_response(body, *, status="200", length=None, exit_code=0, redirect=""):
+        def run(command, **_kwargs):
+            output = Path(command[command.index("--output") + 1])
+            output.write_bytes(body)
+            headers = "\n".join((
+                status, "image/jpeg", str(len(body)), redirect,
+                str(len(body) if length is None else length), "", "1.1"
+            ))
+            return subprocess.CompletedProcess(command, exit_code, headers, "")
+        return run
+
+    def test_only_complete_original_reaches_photos_import(self):
+        body = b"complete image data"
+
+        def import_photo(path, album_id):
+            self.assertEqual(path.read_bytes(), body)
+            self.assertEqual(album_id, "album-id")
+            return {"ok": True}
+
+        with mock.patch.object(HOST.subprocess, "run", side_effect=self.curl_response(body)) as curl, \
+                mock.patch.object(HOST, "import_into_photos", side_effect=import_photo) as photos:
+            result = HOST.handle_message({"url": self.url, "albumId": "album-id"})
+        self.assertTrue(result["imported"])
+        photos.assert_called_once()
+        command = curl.call_args.args[0]
+        self.assertEqual(command[:2], ["/usr/bin/curl", "--disable"])
+        self.assertEqual(command[-2:], ["--url", self.url])
+
+    def test_incomplete_or_partial_response_skips_import_and_preserves_existing_file(self):
+        cases = [
+            (self.curl_response(b"partial", length=25, exit_code=18), "download incomplete"),
+            (self.curl_response(b"partial", length=25), "download incomplete"),
+            (self.curl_response(b"partial", status="206"), "HTTP 206"),
+            (self.curl_response(b"partial", length=""), "could not be verified"),
+        ]
+        for response, error in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                target = directory / "existing.jpg"
+                target.write_bytes(b"existing file")
+                with mock.patch.object(HOST, "TARGET_DIR", directory), \
+                        mock.patch.object(HOST.subprocess, "run", side_effect=response), \
+                        mock.patch.object(HOST, "import_into_photos") as photos:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        HOST.handle_message({"url": self.url, "filename": target.name, "keepFile": True})
+                photos.assert_not_called()
+                self.assertEqual(target.read_bytes(), b"existing file")
+                self.assertEqual(list(directory.iterdir()), [target])
+
+    def test_redirect_is_checked_before_requesting_target(self):
+        response = self.curl_response(b"", status="302", redirect="https://example.com/photo.jpg")
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(HOST.subprocess, "run", side_effect=response) as curl:
+            target = Path(temp) / "photo.jpg"
+            with self.assertRaisesRegex(ValueError, "CDN URLs"):
+                HOST.download_image(self.url, target)
+            self.assertFalse(target.exists())
+            curl.assert_called_once()
 
 
 class AlbumSelectionTests(unittest.TestCase):

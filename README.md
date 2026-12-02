@@ -67,5 +67,5 @@ npm test
 ## 边界
 
 - X、Threads 或 Instagram 前端 DOM 变更后，页面浮动按钮的图片识别逻辑可能需要更新。
-- Photos 导入依赖 macOS 的 `osascript` 和 Photos app 权限。
+- Photos 助手使用 macOS 的 `/usr/bin/curl` 下载原图，校验传输完成后才用 `osascript` 导入 Photos。
 - native helper 只接受 `https://pbs.twimg.com/media/`、`cdninstagram.com` 和 `fbcdn.net` 官方图片 CDN URL，不会下载任意网页地址。

@@ -352,6 +352,9 @@ function describeFailure(job, error) {
   if (/not authorized|not permitted|-1743\b/i.test(detail)) {
     return "Photos 导入权限不足，请检查 macOS 的自动化权限后重试。";
   }
+  if (/IncompleteRead|Image download incomplete/i.test(detail)) {
+    return "原图未下载完整，请重试。";
+  }
   if (job.platform !== "x" && (/\b(403|404|410)\b|SERVER_(FORBIDDEN|BAD_CONTENT|UNAUTHORIZED)/i.test(detail))) {
     return "图片链接可能已过期，请打开原帖重新 Cut。";
   }

@@ -6,8 +6,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 
@@ -15,6 +15,13 @@ TWITTER_MEDIA_HOST = "pbs.twimg.com"
 META_MEDIA_HOST_SUFFIXES = ("cdninstagram.com", "fbcdn.net")
 TARGET_DIR = Path.home() / "Pictures" / "X Photo Saver"
 LOG_PATH = Path.home() / "Library" / "Logs" / "XPhotoSaver" / "native-host.log"
+CURL_PATH = "/usr/bin/curl"
+DOWNLOAD_TIMEOUT = 45
+MAX_REDIRECTS = 4
+CURL_DOWNLOAD_INFO = "\n".join((
+    "%{http_code}", "%{content_type}", "%{size_download}", "%{redirect_url}",
+    "%header{content-length}", "%header{transfer-encoding}", "%{http_version}",
+))
 PHOTOS_IMPORT_SCRIPT = """
 on run argv
   set imagePath to item 1 of argv
@@ -122,6 +129,8 @@ def validate_url(url):
     hostname = (parsed.hostname or "").lower()
     if parsed.scheme != "https":
         raise ValueError("Only HTTPS image URLs are allowed.")
+    if parsed.netloc.lower() not in (hostname, f"{hostname}:443"):
+        raise ValueError("Image URLs must use the default HTTPS port and no credentials.")
     if hostname == TWITTER_MEDIA_HOST and not parsed.path.startswith("/media/"):
         raise ValueError("Only X photo media URLs are allowed.")
     if hostname != TWITTER_MEDIA_HOST and not is_meta_media_host(hostname):
@@ -210,25 +219,67 @@ def list_photos_albums():
 
 
 def download_image(url, target_path):
-    request = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 XPhotoSaver/0.1",
-            "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-        },
-    )
+    url = validate_url(url)
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+    with tempfile.TemporaryDirectory(prefix=".x-photo-download-", dir=target_path.parent) as directory:
+        partial_path = Path(directory) / "image.partial"
+        for _ in range(MAX_REDIRECTS + 1):
+            redirect = download_curl_response(url, partial_path, deadline)
+            if not redirect:
+                partial_path.replace(target_path)
+                return target_path
+            url = validate_url(redirect)
+        raise RuntimeError("Image download failed: too many redirects.")
 
-    with urllib.request.urlopen(request, timeout=45) as response:
-        content_type = response.headers.get("Content-Type", "")
-        if content_type and not content_type.startswith("image/"):
-            raise ValueError(f"URL did not return an image: {content_type}")
 
-        with tempfile.NamedTemporaryFile(delete=False, dir=str(target_path.parent)) as tmp_file:
-            tmp_file.write(response.read())
-            tmp_path = Path(tmp_file.name)
+def download_curl_response(url, partial_path, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("Image download timed out.")
+    try:
+        completed = subprocess.run(
+            [
+                CURL_PATH, "--disable", "--silent", "--globoff", "--fail",
+                "--proto", "=https", "--connect-timeout", "10",
+                "--max-time", f"{remaining:.3f}", "--output", str(partial_path),
+                "--write-out", CURL_DOWNLOAD_INFO, "--user-agent", "Mozilla/5.0 XPhotoSaver/0.1",
+                "--header", "Accept: image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                "--header", "Accept-Encoding: identity", "--url", url,
+            ],
+            capture_output=True, text=True, timeout=remaining + 1,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Image download timed out.") from None
 
-    tmp_path.replace(target_path)
-    return target_path
+    if completed.returncode == 18:
+        raise RuntimeError("Image download incomplete: connection closed early.")
+    if completed.returncode == 28:
+        raise RuntimeError("Image download timed out.")
+
+    fields = completed.stdout.split("\n")
+    if len(fields) != 7:
+        raise RuntimeError(f"Image download failed (curl exit {completed.returncode}).")
+    status, content_type, downloaded, redirect, content_length, transfer_encoding, protocol = fields
+    if completed.returncode != 0:
+        if completed.returncode == 22 and status.isdigit():
+            raise RuntimeError(f"Image download failed (HTTP {status}).")
+        raise RuntimeError(f"Image download failed (curl exit {completed.returncode}).")
+    if status in ("301", "302", "303", "307", "308") and redirect:
+        return redirect
+    if status != "200":
+        raise RuntimeError(f"Image download failed (HTTP {status}).")
+    if not content_type.lower().startswith("image/"):
+        raise RuntimeError("URL did not return an image.")
+
+    written = partial_path.stat().st_size if partial_path.is_file() else 0
+    if not written or not downloaded.isdecimal() or written != int(downloaded):
+        raise RuntimeError("Image download incomplete: the file does not match the transfer size.")
+    if content_length:
+        if not content_length.isdecimal() or written != int(content_length):
+            raise RuntimeError("Image download incomplete: the file does not match Content-Length.")
+    elif protocol not in ("2", "3") and transfer_encoding.lower().split(",")[-1].strip() != "chunked":
+        # An EOF-delimited response cannot prove that it did not end early.
+        raise RuntimeError("Image download incomplete: the response length could not be verified.")
 
 
 def import_into_photos(path, album_id=""):

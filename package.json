@@ -1,6 +1,6 @@
 {
   "name": "chrome-x-cut",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "description": "Chrome extension for saving original X, Threads, and Instagram photos in one click.",
   "scripts": {
