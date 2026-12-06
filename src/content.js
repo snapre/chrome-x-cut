@@ -416,16 +416,17 @@
     if (!result?.ok) {
       const error = result?.error || "未能加入队列。";
       const needsRefresh = /context invalidated|receiving end does not exist|message port closed/i.test(error);
-      showErrorToast(needsRefresh ? "请刷新页面后再 Cut。" : error);
+      showToast(needsRefresh ? "请刷新页面后再 Cut。" : error, true);
       return;
     }
 
     const button = document.getElementById(BUTTON_ID);
     if (!button || !isSameCandidate(activeCandidate, candidate)) {
+      if (result.duplicate) showToast(result.message);
       return;
     }
 
-    setCutFeedback(button, result.duplicate ? "已在队列中" : "已加入队列");
+    setCutFeedback(button, result.duplicate ? result.message : "已加入队列");
     positionButton(button, activeCandidate);
     queueFeedbackTimer = window.setTimeout(() => {
       setCutFeedback(button);
@@ -444,7 +445,7 @@
     button.title = label || "一键保存当前原图";
   }
 
-  function showErrorToast(message) {
+  function showToast(message, isError = false) {
     const existing = document.getElementById(TOAST_ID);
     if (existing) {
       existing.remove();
@@ -453,7 +454,8 @@
     const toast = document.createElement("div");
     toast.id = TOAST_ID;
     toast.className = "x-photo-saver-toast";
-    toast.setAttribute("role", "alert");
+    toast.classList.toggle("is-error", isError);
+    toast.setAttribute("role", isError ? "alert" : "status");
     toast.textContent = message;
     getOverlayRoot().appendChild(toast);
     window.setTimeout(() => toast.remove(), 3200);

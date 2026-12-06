@@ -60,7 +60,7 @@
 }
 
 .x-photo-saver-toast {
-  background: rgba(189, 39, 30, 0.96);
+  background: rgba(15, 20, 25, 0.94);
   border-radius: 8px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
   color: #ffffff;
@@ -72,6 +72,10 @@
   pointer-events: none;
   position: fixed;
   z-index: 2147483647;
+}
+
+.x-photo-saver-toast.is-error {
+  background: rgba(189, 39, 30, 0.96);
 }
 
 @media (max-width: 720px) {

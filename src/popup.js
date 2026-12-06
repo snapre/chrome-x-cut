@@ -202,7 +202,7 @@
         throw new Error((response && response.error) || "没有找到当前图片。");
       }
 
-      setSaveFeedback(response.duplicate ? "已在队列中" : "已加入队列", true);
+      setSaveFeedback(response.duplicate ? response.message : "已加入队列", true);
       saveFeedbackTimer = window.setTimeout(setSaveFeedback, 1200);
       if (!response.duplicate) {
         CutShutterSound.play(preparedAudio).catch(() => {});
@@ -254,7 +254,7 @@
 
       const messages = [];
       if (result.retriedCount) messages.push(`已将 ${result.retriedCount} 张重新加入队列`);
-      if (result.skippedCount) messages.push(`${result.skippedCount} 张已有相同任务在队列中`);
+      if (result.skippedCount) messages.push(`${result.skippedCount} 张已有保存记录或任务，已跳过`);
       setStatus(messages.length ? `${messages.join("，")}。` : "没有可重试的失败记录。");
     } catch (error) {
       setStatus(error.message, true);

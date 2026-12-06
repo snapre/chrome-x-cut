@@ -63,6 +63,27 @@
     };
   }
 
+  function getMediaKey(input) {
+    try {
+      const url = new URL(input);
+      if (url.protocol !== "https:") return "";
+
+      const filename = decodeURIComponent(url.pathname.split("/").pop()).replace(/\.[a-z0-9]+$/i, "");
+      if (!filename) return "";
+
+      if (url.hostname === TWITTER_MEDIA_HOST && url.pathname.startsWith(TWITTER_MEDIA_PATH_PREFIX)) {
+        return `x:${filename}`;
+      }
+      if (isMetaMediaHost(url.hostname)) {
+        // The same Meta asset can be served from different CDN hosts and rendition paths.
+        return `meta:${filename}`;
+      }
+    } catch (_error) {
+      // Older records without a usable thumbnail cannot identify the original image.
+    }
+    return "";
+  }
+
   function makeImageFilename(parts) {
     const statusId = sanitizeFilenamePart(parts.statusId || "unknown-status");
     const mediaId = sanitizeFilenamePart(parts.mediaId || "image");
@@ -188,6 +209,7 @@
   }
 
   const api = {
+    getMediaKey,
     getPlatformFromPageUrl,
     getPostIdFromPageUrl,
     getStatusIdFromPageUrl,

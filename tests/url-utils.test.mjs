@@ -90,3 +90,11 @@ assert.equal(utils.getPostIdFromPageUrl("https://www.instagram.com/reel/Reel-456
 
 assert.throws(() => utils.normalizeTwitterImageUrl("https://example.com/image.jpg"));
 assert.throws(() => utils.normalizeMediaImageUrl("https://cdninstagram.com.evil.example/image.jpg"));
+
+assert.equal(utils.getMediaKey("https://pbs.twimg.com/media/Gabc123?format=jpg&name=small"), "x:Gabc123");
+assert.equal(utils.getMediaKey("https://pbs.twimg.com/media/Gabc123.png?name=orig"), "x:Gabc123");
+assert.equal(utils.getMediaKey("https://scontent.cdninstagram.com/v/t51.2885-15/12345_n.jpg?signature=1"), "meta:12345_n");
+assert.equal(utils.getMediaKey("https://scontent.fbcdn.net/v/t51.2885-15/s640x640/12345_n.webp?signature=2"), "meta:12345_n");
+assert.equal(utils.getMediaKey("https://scontent.fbcdn.net/v/t51.2885-15/s640x640/12346_n.webp?signature=2"), "meta:12346_n");
+assert.equal(utils.getMediaKey("https://cdninstagram.com.evil.example/image.jpg"), "");
+assert.equal(utils.getMediaKey(undefined), "");

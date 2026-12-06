@@ -3,14 +3,28 @@ const CutGalleryStore = (() => {
 
   const databaseName = "cut-gallery";
   const storeName = "saved-photos";
+  const mediaIndex = "mediaKey";
   let databasePromise;
 
   function open() {
     if (!databasePromise) {
       databasePromise = new Promise((resolve, reject) => {
-        const request = indexedDB.open(databaseName, 1);
-        request.onupgradeneeded = () => {
-          request.result.createObjectStore(storeName, { keyPath: "id" });
+        const request = indexedDB.open(databaseName, 2);
+        request.onupgradeneeded = ({ oldVersion }) => {
+          const store = oldVersion === 0 ? request.result.createObjectStore(storeName, { keyPath: "id" }) :
+            request.transaction.objectStore(storeName);
+          store.createIndex(mediaIndex, "mediaKey");
+          if (oldVersion === 0) return;
+
+          const records = store.openCursor();
+          records.onsuccess = () => {
+            const cursor = records.result;
+            if (!cursor) return;
+
+            const mediaKey = XPhotoSaverUrlUtils.getMediaKey(cursor.value.thumbnail);
+            if (mediaKey) cursor.update({ ...cursor.value, mediaKey });
+            cursor.continue();
+          };
         };
         request.onsuccess = () => {
           const db = request.result;
@@ -38,7 +52,8 @@ const CutGalleryStore = (() => {
       transaction.onabort = () => reject(transaction.error || new Error("图库写入中断"));
       for (const record of records) {
         const { id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination } = record;
-        store.put({ id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination });
+        const mediaKey = XPhotoSaverUrlUtils.getMediaKey(thumbnail) || undefined;
+        store.put({ id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination, mediaKey });
       }
     });
   }
@@ -52,5 +67,14 @@ const CutGalleryStore = (() => {
     });
   }
 
-  return { archive, list };
+  async function hasSaved(mediaKey) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const request = db.transaction(storeName, "readonly").objectStore(storeName).index(mediaIndex).getKey(mediaKey);
+      request.onsuccess = () => resolve(request.result !== undefined);
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  return { archive, list, hasSaved };
 })();

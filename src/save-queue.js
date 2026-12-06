@@ -3,6 +3,11 @@ const QUEUE_ALARM = "cut-queue";
 const MAX_SUCCESS_RECORDS = 100;
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 const PHOTOS_TIMEOUT_MS = 3 * 60_000;
+const DUPLICATE_MESSAGES = {
+  success: "已保存过",
+  pending: "已在队列中",
+  uncertain: "这张图片的上次保存结果待确认，请先检查保存位置，再从 Cut 记录重试。"
+};
 
 let queueWrites = Promise.resolve();
 let processing = false;
@@ -80,15 +85,18 @@ async function getDestination() {
   };
 }
 
-function destinationKey(destination) {
-  return destination.mode === "photos" ?
-    JSON.stringify(["photos", destination.albumId]) :
-    JSON.stringify(["download", destination.subdirectory]);
+function getJobMediaKey(job) {
+  return XPhotoSaverUrlUtils.getMediaKey(job.thumbnail || job.url);
 }
 
-function isDuplicate(jobs, mediaKey, destination) {
-  return jobs.some((job) => (job.status === "queued" || job.status === "saving") &&
-    job.mediaKey === mediaKey && destinationKey(job.destination) === destinationKey(destination));
+async function findDuplicate(jobs, mediaKey, retryJobId) {
+  if (!mediaKey) return "";
+
+  const matching = jobs.filter((job) => job.id !== retryJobId && job.status !== "failed" && getJobMediaKey(job) === mediaKey);
+  if (matching.some((job) => job.status === "success")) return "success";
+  if (matching.some((job) => job.status === "queued" || job.status === "saving")) return "pending";
+  if (await CutGalleryStore.hasSaved(mediaKey)) return "success";
+  return matching.some((job) => job.status === "uncertain") ? "uncertain" : "";
 }
 
 function safeSourcePage(pageUrl) {
@@ -102,24 +110,25 @@ function safeSourcePage(pageUrl) {
 async function enqueuePhoto(srcUrl, sourcePage, origin) {
   const pageUrl = safeSourcePage(sourcePage);
   const image = XPhotoSaverUrlUtils.normalizeMediaImageUrl(srcUrl, pageUrl);
-  const imageUrl = new URL(image.url);
   const thumbnail = new URL(image.url);
   if (image.platform === "x") {
     thumbnail.searchParams.set("name", "small");
   }
 
-  // Ignore CDN signature and size parameters when comparing pending saves.
-  const mediaKey = JSON.stringify([image.platform, imageUrl.pathname.replace(/\.[a-z0-9]+$/i, "")]);
+  const mediaKey = XPhotoSaverUrlUtils.getMediaKey(image.url);
+  if (!mediaKey) throw new Error("无法识别这张图片的资源地址。");
+
   const result = await withQueue(async (jobs) => {
-    const destination = await getDestination();
-    if (isDuplicate(jobs, mediaKey, destination)) {
-      return { ok: true, duplicate: true };
+    const duplicate = await findDuplicate(jobs, mediaKey);
+    if (duplicate === "uncertain") throw new Error(DUPLICATE_MESSAGES[duplicate]);
+    if (duplicate) {
+      return { ok: true, duplicate: true, message: DUPLICATE_MESSAGES[duplicate] };
     }
 
+    const destination = await getDestination();
     const now = Date.now();
     const job = {
       id: crypto.randomUUID(),
-      mediaKey,
       platform: image.platform,
       url: image.url,
       thumbnail: thumbnail.href,
@@ -152,11 +161,10 @@ async function retryPhoto(jobId, useCurrentDestination) {
       throw new Error("这条记录当前无法重试。");
     }
 
-    const destination = useCurrentDestination ? await getDestination() : job.destination;
-    if (isDuplicate(jobs, job.mediaKey, destination)) {
-      throw new Error("这张图片已在同一保存位置的队列中。");
-    }
+    const duplicate = await findDuplicate(jobs, getJobMediaKey(job), job.id);
+    if (duplicate) throw new Error(DUPLICATE_MESSAGES[duplicate]);
 
+    const destination = useCurrentDestination ? await getDestination() : job.destination;
     await ensureQueueAlarm();
     await writeQueue([...jobs.filter((item) => item.id !== jobId), prepareRetry(job, destination)]);
     return { ok: true, jobId };
@@ -167,7 +175,7 @@ async function retryPhoto(jobId, useCurrentDestination) {
 
 async function retryFailedPhotos() {
   const result = await withQueue(async (jobs) => {
-    const pending = jobs.filter((job) => job.status === "queued" || job.status === "saving");
+    const blockingJobs = jobs.filter((job) => job.status !== "failed");
     const retained = [];
     const retries = [];
     let skippedCount = 0;
@@ -177,7 +185,7 @@ async function retryFailedPhotos() {
         retained.push(job);
         continue;
       }
-      if (isDuplicate(pending, job.mediaKey, job.destination)) {
+      if (await findDuplicate(blockingJobs, getJobMediaKey(job))) {
         retained.push(job);
         skippedCount += 1;
         continue;
@@ -185,7 +193,7 @@ async function retryFailedPhotos() {
 
       const retry = prepareRetry(job);
       retries.push(retry);
-      pending.push(retry);
+      blockingJobs.push(retry);
     }
 
     if (retries.length) {
