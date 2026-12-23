@@ -5,6 +5,30 @@ const require = createRequire(import.meta.url);
 const utils = require("../src/url-utils.js");
 
 {
+  const post = "https://bsky.app/profile/bsky.app/post/3n2m24be4e223";
+  const cid = "bafkreiau3zyexluy3ri4q4az2fiiagzsmn5x4drfv2pttv7z4bzxd7nopu";
+  const thumb = `https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:z72i7hdynmk6r22z27h6tvur/${cid}`;
+  const full = thumb.replace("feed_thumbnail", "feed_fullsize");
+  assert.equal(utils.getPlatformFromPageUrl(post), "bsky");
+  assert.equal(utils.getPlatformFromPageUrl("https://bsky.app.example/"), "");
+  assert.equal(utils.getPostIdFromPageUrl(post), "3n2m24be4e223");
+  for (const src of [thumb, full, thumb + "@jpeg", full + "@webp?test=1", full + "@jpeg"]) {
+    assert.deepEqual(utils.normalizeMediaImageUrl(src, post), {
+      url: full + "@jpeg", platform: "bsky", mediaId: cid, extension: "jpg"
+    });
+    assert.equal(utils.getMediaKey(src), `bsky:${cid}`);
+  }
+  for (const src of [
+    thumb.replace("feed_thumbnail", "avatar"), thumb.replace("feed_thumbnail", "banner"),
+    thumb.replace("https:", "http:"), thumb.replace("cdn.bsky.app", "cdn.bsky.app.example"),
+    thumb.replace("//cdn", "//user@cdn"), thumb.replace(".app/", ".app:8443/"), full + "/other"
+  ]) {
+    assert.throws(() => utils.normalizeMediaImageUrl(src, post));
+    assert.equal(utils.getMediaKey(src), "");
+  }
+}
+
+{
   const normalized = utils.normalizeTwitterImageUrl("https://pbs.twimg.com/media/Gabc123?format=jpg&name=small");
   assert.equal(normalized.url, "https://pbs.twimg.com/media/Gabc123?format=jpg&name=orig");
   assert.equal(normalized.mediaId, "Gabc123");

@@ -12,6 +12,9 @@ from pathlib import Path
 
 
 TWITTER_MEDIA_HOST = "pbs.twimg.com"
+BSKY_PHOTO_PATH = re.compile(
+    r"/img/feed_fullsize/plain/did:(?:plc|web):[a-zA-Z0-9._:%-]+/[a-zA-Z0-9]+@jpeg"
+)
 META_MEDIA_HOST_SUFFIXES = ("cdninstagram.com", "fbcdn.net")
 TARGET_DIR = Path.home() / "Pictures" / "X Photo Saver"
 LOG_PATH = Path.home() / "Library" / "Logs" / "XPhotoSaver" / "native-host.log"
@@ -131,10 +134,14 @@ def validate_url(url):
         raise ValueError("Only HTTPS image URLs are allowed.")
     if parsed.netloc.lower() not in (hostname, f"{hostname}:443"):
         raise ValueError("Image URLs must use the default HTTPS port and no credentials.")
+    if hostname == "cdn.bsky.app":
+        if not BSKY_PHOTO_PATH.fullmatch(parsed.path) or parsed.params:
+            raise ValueError("Only full-size Bluesky post photos are allowed.")
+        return url
     if hostname == TWITTER_MEDIA_HOST and not parsed.path.startswith("/media/"):
         raise ValueError("Only X photo media URLs are allowed.")
     if hostname != TWITTER_MEDIA_HOST and not is_meta_media_host(hostname):
-        raise ValueError("Only X, Threads, and Instagram image CDN URLs are allowed.")
+        raise ValueError("Only X, Threads, Instagram, and Bluesky image CDN URLs are allowed.")
     return url
 
 

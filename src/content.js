@@ -3,9 +3,12 @@
 
   const BUTTON_ID = "x-photo-saver-button";
   const TOAST_ID = "x-photo-saver-toast";
-  const MEDIA_SELECTOR = 'img, source, [src], [srcset], [style*="pbs.twimg.com/media/"], [style*="cdninstagram.com"], [style*="fbcdn.net"]';
+  const IS_BSKY = location.hostname === "bsky.app";
+  const MEDIA_SELECTOR = IS_BSKY ?
+    'img[src*="cdn.bsky.app/img/feed_"], [style*="cdn.bsky.app/img/feed_"]' :
+    'img, source, [src], [srcset], [style*="pbs.twimg.com/media/"], [style*="cdninstagram.com"], [style*="fbcdn.net"]';
   const MEDIA_HIT_CONTAINER_SELECTOR = 'picture, figure, article, a[href*="/photo/"], a[href*="/post/"], a[href*="/p/"], a[href*="/reel/"], [data-testid="tweetPhoto"], [data-testid="swipe-to-dismiss"]';
-  const MIN_IMAGE_AREA = 180 * 180;
+  const MIN_IMAGE_AREA = IS_BSKY ? 100 * 100 : 180 * 180;
   const BUTTON_MARGIN = 10;
   const HIDE_DELAY_MS = 100;
   const QUEUE_FEEDBACK_MS = 1200;
@@ -38,6 +41,11 @@
     if (message.type === "X_GET_AND_SAVE") {
       saveCurrentPhoto().then(sendResponse);
       return true;
+    }
+    if (IS_BSKY && message.type === "X_GET_PHOTO_PAGE") {
+      const candidate = collectMediaCandidates().find((item) => item.src === message.srcUrl && item.visible);
+      sendResponse(candidate ? getCandidatePageUrl(candidate) : location.href);
+      return false;
     }
 
     if (message.documentUrl && message.documentUrl !== location.href) {
@@ -96,7 +104,9 @@
     const rect = candidate.rect;
     const minLeft = Math.max(rect.left + BUTTON_MARGIN, BUTTON_MARGIN);
     const maxLeft = Math.min(rect.right - button.offsetWidth - BUTTON_MARGIN, window.innerWidth - button.offsetWidth - BUTTON_MARGIN);
-    const minTop = Math.max(rect.top + BUTTON_MARGIN, BUTTON_MARGIN);
+    // The Bluesky viewer reserves the top-left corner for its image menu.
+    const inBskyViewer = IS_BSKY && candidate.element.closest('[role="dialog"]');
+    const minTop = Math.max(rect.top + BUTTON_MARGIN, inBskyViewer ? 64 : BUTTON_MARGIN);
     const maxTop = Math.min(rect.bottom - button.offsetHeight - BUTTON_MARGIN, window.innerHeight - button.offsetHeight - BUTTON_MARGIN);
     const left = clamp(rect.left + BUTTON_MARGIN, minLeft, maxLeft);
     const top = clamp(rect.top + BUTTON_MARGIN, minTop, maxTop);
@@ -211,6 +221,13 @@
       return isUsableCandidate(candidate);
     });
 
+    if (IS_BSKY) {
+      const dialogPhoto = candidates.find(({ element, rect }) =>
+        element.closest('[role="dialog"]') && containsPoint(rect, window.innerWidth / 2, window.innerHeight / 2));
+      if (dialogPhoto) return dialogPhoto;
+      const hovered = candidates.find((item) => isSameCandidate(activeCandidate, item));
+      if (hovered) return hovered;
+    }
     candidates.sort((a, b) => b.area - a.area);
     return candidates[0] || null;
   }
@@ -287,6 +304,9 @@
       return false;
     }
 
+    // Bluesky link previews also use feed_thumbnail, but aren't post photos.
+    if (IS_BSKY && candidate.element.closest('a[href]:not([href*="/post/"])')) return false;
+
     try {
       XPhotoSaverUrlUtils.normalizeMediaImageUrl(candidate.src, location.href);
       return true;
@@ -348,6 +368,13 @@
 
   function getUsefulRect(element) {
     const rect = element.getBoundingClientRect();
+    if (IS_BSKY && element.naturalWidth && element.naturalHeight &&
+        element.closest('[role="dialog"]') && getComputedStyle(element).objectFit === "contain") {
+      const scale = Math.min(rect.width / element.naturalWidth, rect.height / element.naturalHeight);
+      const width = element.naturalWidth * scale;
+      const height = element.naturalHeight * scale;
+      return new DOMRect(rect.left + (rect.width - width) / 2, rect.top + (rect.height - height) / 2, width, height);
+    }
     if (rect.width > 0 && rect.height > 0) {
       return rect;
     }
@@ -361,8 +388,25 @@
   }
 
   function getCandidatePageUrl(candidate) {
+    if (IS_BSKY) return getBskyPostUrl(candidate);
     const link = findPostLink(candidate.element);
     return link ? new URL(link.href, location.href).toString() : location.href;
+  }
+
+  function getBskyPostUrl(candidate) {
+    let element = candidate.element;
+    if (element.closest('[role="dialog"]')) {
+      // The lightbox has no permalink and leaves the feed URL unchanged.
+      const key = XPhotoSaverUrlUtils.getMediaKey(candidate.src);
+      const source = collectMediaCandidates().find((item) =>
+        !item.element.closest('[role="dialog"]') && XPhotoSaverUrlUtils.getMediaKey(item.src) === key);
+      if (source) element = source.element;
+    }
+
+    const post = element.closest('[data-testid^="feedItem-"], [data-testid^="postThreadItem-"], [role="link"], article');
+    const link = element.closest('a[href*="/post/"]') || post?.querySelector('a[href^="/profile/"][href*="/post/"]');
+    const match = link?.pathname.match(/^\/profile\/[^/]+\/post\/[^/]+/);
+    return match && link.origin === location.origin ? location.origin + match[0] : location.href;
   }
 
   function findPostLink(element) {

@@ -501,7 +501,7 @@ body:has(#preview[open]) { overflow: hidden; }
 
 @media (max-width: 420px) {
   :root { --gutter: 14px; }
-  .sources span { padding-inline: 10px; }
+  .sources span { padding-inline: clamp(4px, 2vw, 8px); font-size: 12px; }
   .tiles { columns: 132px 2; }
   .tile button { border-radius: 8px; }
 }

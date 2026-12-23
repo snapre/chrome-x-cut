@@ -3,6 +3,8 @@
 
   const TWITTER_MEDIA_HOST = "pbs.twimg.com";
   const TWITTER_MEDIA_PATH_PREFIX = "/media/";
+  const BSKY_MEDIA_HOST = "cdn.bsky.app";
+  const BSKY_PHOTO_PATH = /^\/img\/feed_(?:thumbnail|fullsize)\/plain\/(did:(?:plc|web):[a-zA-Z0-9._:%-]+)\/([a-zA-Z0-9]+)(?:@(?:jpeg|jpg|png|webp|avif))?$/;
   const META_MEDIA_HOST_SUFFIXES = ["cdninstagram.com", "fbcdn.net"];
   const FALLBACK_EXTENSION = "jpg";
   const EXTENSIONS_BY_FORMAT = {
@@ -40,6 +42,13 @@
     };
   }
 
+  function parseBskyPhoto(url) {
+    if (url.protocol !== "https:" || url.hostname !== BSKY_MEDIA_HOST || url.port || url.username || url.password) {
+      return null;
+    }
+    return url.pathname.match(BSKY_PHOTO_PATH);
+  }
+
   function normalizeMediaImageUrl(input, pageUrl) {
     if (!input) {
       throw new Error("No image URL was provided.");
@@ -48,6 +57,18 @@
     const url = new URL(input);
     if (url.hostname === TWITTER_MEDIA_HOST) {
       return Object.assign({ platform: "x" }, normalizeTwitterImageUrl(input));
+    }
+
+    const bskyPhoto = parseBskyPhoto(url);
+    if (bskyPhoto) {
+      const [, did, cid] = bskyPhoto;
+      // Without a format suffix the CDN negotiates the encoding using Accept.
+      return {
+        url: `https://${BSKY_MEDIA_HOST}/img/feed_fullsize/plain/${did}/${cid}@jpeg`,
+        platform: "bsky",
+        mediaId: cid,
+        extension: "jpg"
+      };
     }
 
     if (url.protocol !== "https:" || !isMetaMediaHost(url.hostname)) {
@@ -67,6 +88,9 @@
     try {
       const url = new URL(input);
       if (url.protocol !== "https:") return "";
+
+      const bskyPhoto = parseBskyPhoto(url);
+      if (bskyPhoto) return `bsky:${bskyPhoto[2]}`;
 
       const filename = decodeURIComponent(url.pathname.split("/").pop()).replace(/\.[a-z0-9]+$/i, "");
       if (!filename) return "";
@@ -152,6 +176,7 @@
 
     try {
       const hostname = new URL(pageUrl).hostname.toLowerCase();
+      if (hostname === "bsky.app") return "bsky";
       if (hostname === "x.com" || hostname.endsWith(".x.com") || hostname === "twitter.com" || hostname.endsWith(".twitter.com")) {
         return "x";
       }
@@ -205,7 +230,7 @@
 
   function sanitizePlatform(platform) {
     const normalized = String(platform || "").toLowerCase();
-    return ["x", "threads", "instagram"].includes(normalized) ? normalized : "social";
+    return ["x", "threads", "instagram", "bsky"].includes(normalized) ? normalized : "social";
   }
 
   const api = {

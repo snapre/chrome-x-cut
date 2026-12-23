@@ -21,6 +21,7 @@ chrome.runtime.onInstalled.addListener(() => {
     documentUrlPatterns: [
       "https://x.com/*",
       "https://twitter.com/*",
+      "https://bsky.app/*",
       "https://threads.com/*",
       "https://*.threads.com/*",
       "https://threads.net/*",
@@ -30,6 +31,8 @@ chrome.runtime.onInstalled.addListener(() => {
     ],
     targetUrlPatterns: [
       "https://pbs.twimg.com/media/*",
+      "https://cdn.bsky.app/img/feed_thumbnail/plain/*",
+      "https://cdn.bsky.app/img/feed_fullsize/plain/*",
       "https://*.cdninstagram.com/*",
       "https://*.fbcdn.net/*"
     ]
@@ -39,13 +42,20 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(migrateOptions);
 migrateOptions();
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== MENU_ID || !info.srcUrl) {
     return;
   }
 
   const origin = tab ? { tabId: tab.id, frameId: info.frameId, documentUrl: info.frameUrl || tab.url } : null;
-  enqueuePhoto(info.srcUrl, info.pageUrl || (tab && tab.url), origin).then((result) => {
+  let pageUrl = info.pageUrl || tab?.url;
+  if (tab && XPhotoSaverUrlUtils.getPlatformFromPageUrl(pageUrl) === "bsky") {
+    const postUrl = await chrome.tabs.sendMessage(tab.id, {
+      type: "X_GET_PHOTO_PAGE", srcUrl: info.srcUrl
+    }, { frameId: info.frameId ?? 0 }).catch(() => "");
+    pageUrl = postUrl || pageUrl;
+  }
+  enqueuePhoto(info.srcUrl, pageUrl, origin).then((result) => {
     notifyOrigin(origin, { type: "X_QUEUE_RESULT", srcUrl: info.srcUrl, result });
   }).catch((error) => {
     notifyOrigin(origin, { type: "X_QUEUE_RESULT", result: { ok: false, error: error.message } });

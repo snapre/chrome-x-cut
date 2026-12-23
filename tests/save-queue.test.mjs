@@ -106,6 +106,27 @@ async function waitFor(condition) {
   assert.fail("Timed out waiting for the queue");
 }
 
+test("Bluesky sends a full-size JPEG to Photos and recognizes its thumbnail after restart", async () => {
+  const worker = startWorker();
+  const post = "https://bsky.app/profile/example.com/post/3n2m24be4e223";
+  const thumb = "https://cdn.bsky.app/img/feed_thumbnail/plain/did:web:example.com/bafkreiphoto";
+  const full = thumb.replace("feed_thumbnail", "feed_fullsize");
+  await worker.enqueuePhoto(thumb, post + "?ref=feed", origin);
+  await waitFor(() => worker.imports.length === 1);
+  assert.equal(worker.imports[0].payload.url, full + "@jpeg");
+  assert.equal(worker.imports[0].payload.filename, "bsky-3n2m24be4e223-bafkreiphoto.jpg");
+  assert.equal((await worker.enqueuePhoto(full, post, origin)).message, "已在队列中");
+  worker.imports[0].reply({ ok: true, imported: true });
+  await waitFor(() => worker.jobs()[0].status === "success");
+  const [saved] = worker.jobs();
+  assert.equal(saved.thumbnail, thumb + "@jpeg");
+  assert.equal(saved.pageUrl, post);
+  assert.equal(saved.platform, "bsky");
+  const restarted = startWorker([saved], "download");
+  assert.equal((await restarted.enqueuePhoto(full + "@webp", post, origin)).message, "已保存过");
+  assert.equal(restarted.downloads.size, 0);
+});
+
 test("ten rapid clicks are accepted before the first Photos import finishes", async () => {
   const worker = startWorker();
   const accepted = await Promise.all(Array.from({ length: 10 }, (_, i) => worker.enqueue(`photo${i}`)));

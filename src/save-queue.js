@@ -113,6 +113,8 @@ async function enqueuePhoto(srcUrl, sourcePage, origin) {
   const thumbnail = new URL(image.url);
   if (image.platform === "x") {
     thumbnail.searchParams.set("name", "small");
+  } else if (image.platform === "bsky") {
+    thumbnail.pathname = thumbnail.pathname.replace("/img/feed_fullsize/", "/img/feed_thumbnail/");
   }
 
   const mediaKey = XPhotoSaverUrlUtils.getMediaKey(image.url);
@@ -362,6 +364,9 @@ function describeFailure(job, error) {
   }
   if (/IncompleteRead|Image download incomplete/i.test(detail)) {
     return "原图未下载完整，请重试。";
+  }
+  if (job.platform === "bsky" && /Only X, Threads, and Instagram image CDN URLs/i.test(detail)) {
+    return "请更新 Photos 助手以支持 Bluesky，然后重试。";
   }
   if (job.platform !== "x" && (/\b(403|404|410)\b|SERVER_(FORBIDDEN|BAD_CONTENT|UNAUTHORIZED)/i.test(detail))) {
     return "图片链接可能已过期，请打开原帖重新 Cut。";

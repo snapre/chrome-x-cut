@@ -3,7 +3,7 @@
 
   const queueKey = "cutJobs";
   const pageSize = 48;
-  const platformNames = { x: "X", threads: "Threads", instagram: "Instagram" };
+  const platformNames = { x: "X", threads: "Threads", instagram: "Instagram", bsky: "Bluesky" };
   const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "full" });
   const monthFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long" });
   const dayFormat = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric" });
@@ -261,6 +261,9 @@
     if (!thumbnail && record.platform === "x" && url.searchParams.get("name") !== "large") {
       fallback = url.href;
       url.searchParams.set("name", "large");
+    } else if (!thumbnail && record.platform === "bsky") {
+      fallback = url.href;
+      url.pathname = url.pathname.replace("/img/feed_thumbnail/", "/img/feed_fullsize/");
     }
     image.addEventListener("error", () => {
       if (fallback) {

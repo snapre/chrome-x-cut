@@ -1,6 +1,6 @@
 # Social Photo Saver
 
-一个本地 Chrome MV3 扩展，用来在 X、Threads 和 Instagram 图片页面一键保存原图。
+一个本地 Chrome MV3 扩展，用来在 X、Threads、Instagram 和 Bluesky 一键保存高清图片。
 
 它分两档能力：
 
@@ -14,13 +14,13 @@ Photos 模式会读取当前图库中的普通相册并提供下拉选择。选�
 1. 打开 `chrome://extensions/`。
 2. 开启 Developer mode。
 3. 点击 Load unpacked，选择这个仓库目录：`/Users/snapre/Documents/chrome-x-cut`。
-4. 打开 X、Threads 或 Instagram 的图片页面，鼠标移到图片上，左上角会出现 `Cut` 按钮。
+4. 打开 X、Threads、Instagram 或 Bluesky 的图片页面，鼠标移到图片上，左上角会出现 `Cut` 按钮。
 
 也可以点扩展图标里的“保存当前原图”，或在图片上右键选择 `Save original social photo`。
 
 ## 导入 Photos app
 
-如果只需要下载到本地，不需要做这一步。
+如果只需要下载到本地，不需要做这一步。从旧版本升级到 0.6.5 时，使用 Photos 保存 Bluesky 图片需要重新运行下面的安装命令来更新助手。
 
 1. 在 `chrome://extensions/` 里复制这个扩展的 ID。
 2. 在本仓库运行：
@@ -42,7 +42,7 @@ EXTENSION_ID=<你的扩展 ID> scripts/install-native-host.sh
 
 ## 使用
 
-- 打开 X 的 `/status/.../photo/1`、Threads 的 `/post/.../media` 或 Instagram 的 `/p/...` 图片页面。
+- 打开 X 的 `/status/.../photo/1`、Threads 的 `/post/.../media`、Instagram 的 `/p/...`，或在 `bsky.app` 浏览信息流、帖子和大图。
 - 把鼠标移到图片上并点击 `Cut`，图片入队后可以马上继续 Cut。
 - 快捷键：`Alt+Shift+S`。
 
@@ -51,6 +51,8 @@ EXTENSION_ID=<你的扩展 ID> scripts/install-native-host.sh
 点击弹窗顶部的「图片图库」，可以按保存日期和来源浏览成功记录，点图预览或打开原帖。超过最近 100 条的成功记录会保存在本机图库中。升级前已被旧版清理的记录无法恢复。部分 CDN 图片链接可能过期，图库会保留这些图片的记录和原帖入口。
 
 扩展会把 `pbs.twimg.com/media/...&name=small` 这类地址转换为 `name=orig`，尽量保存 X 提供的原图版本。Threads 和 Instagram 使用页面实际提供的 Meta CDN 图片地址，并完整保留其中的临时签名参数。
+
+Bluesky 保存官方 CDN 的 `feed_fullsize` 大图，固定使用 JPEG 格式。这个版本可能经过平台重新编码。信息流缩略图和大图按同一内容标识符（CID）去重，头像和横幅不参与识别。
 
 ## 卸载 native helper
 
@@ -66,6 +68,6 @@ npm test
 
 ## 边界
 
-- X、Threads 或 Instagram 前端 DOM 变更后，页面浮动按钮的图片识别逻辑可能需要更新。
+- 各平台前端 DOM 变更后，页面浮动按钮的图片识别逻辑可能需要更新。
 - Photos 助手使用 macOS 的 `/usr/bin/curl` 下载原图，校验传输完成后才用 `osascript` 导入 Photos。
-- native helper 只接受 `https://pbs.twimg.com/media/`、`cdninstagram.com` 和 `fbcdn.net` 官方图片 CDN URL，不会下载任意网页地址。
+- native helper 只接受 `https://pbs.twimg.com/media/`、`cdninstagram.com`、`fbcdn.net` 和 `https://cdn.bsky.app/img/feed_fullsize/plain/` 的官方图片 CDN URL，不会下载任意网页地址。

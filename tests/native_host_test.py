@@ -14,6 +14,21 @@ SPEC.loader.exec_module(HOST)
 
 
 class MediaUrlValidationTests(unittest.TestCase):
+    def test_only_accepts_fullsize_bluesky_post_photos(self):
+        url = "https://cdn.bsky.app/img/feed_fullsize/plain/did:plc:abc/bafkreiphoto@jpeg"
+        self.assertEqual(HOST.validate_url(url), url)
+        for invalid in (
+            url.replace("cdn.bsky.app", "cdn.bsky.app.example"),
+            url.replace("cdn.bsky.app", "bsky.app"),
+            url.replace("feed_fullsize", "feed_thumbnail"),
+            url.replace("feed_fullsize", "avatar"),
+            url.replace("https:", "http:"),
+            url.replace(".app/", ".app:8443/"),
+            url + "/other",
+        ):
+            with self.subTest(url=invalid), self.assertRaises(ValueError):
+                HOST.validate_url(invalid)
+
     def test_accepts_x_media_url(self):
         url = "https://pbs.twimg.com/media/Gabc123?format=jpg&name=orig"
         self.assertEqual(HOST.validate_url(url), url)

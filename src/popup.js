@@ -34,7 +34,7 @@
     failed: "失败",
     uncertain: "待确认"
   };
-  const platformLabels = { x: "X", threads: "Threads", instagram: "Instagram" };
+  const platformLabels = { x: "X", threads: "Threads", instagram: "Instagram", bsky: "Bluesky" };
   const timeFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
   let jobs = [];
   let loadedJobs = false;
@@ -367,7 +367,7 @@
       chrome.tabs.sendMessage(tabId, message, (response) => {
         const error = chrome.runtime.lastError;
         if (error) {
-          reject(new Error("请先打开 X、Threads 或 Instagram 图片页面。"));
+          reject(new Error("请先打开 X、Threads、Instagram 或 Bluesky 图片页面。"));
           return;
         }
         resolve(response);
