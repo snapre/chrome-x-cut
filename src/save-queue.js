@@ -69,13 +69,13 @@ async function ensureQueueAlarm() {
   }
 }
 
-async function getDestination() {
+async function getDestination({ libraryOnly = false } = {}) {
   const options = await getOptions();
-  if (options.mode === "photos") {
+  if (libraryOnly || options.mode === "photos") {
     return {
       mode: "photos",
-      albumId: options.albumId || "",
-      albumName: options.albumName || "",
+      albumId: libraryOnly ? "" : options.albumId || "",
+      albumName: libraryOnly ? "" : options.albumName || "",
       keepFile: Boolean(options.keepFileAfterPhotosImport)
     };
   }
@@ -107,7 +107,7 @@ function safeSourcePage(pageUrl) {
   return url.protocol === "https:" ? url.origin + url.pathname : "";
 }
 
-async function enqueuePhoto(srcUrl, sourcePage, origin) {
+async function enqueuePhoto(srcUrl, sourcePage, origin, saveOptions) {
   const pageUrl = safeSourcePage(sourcePage);
   const image = XPhotoSaverUrlUtils.normalizeMediaImageUrl(srcUrl, pageUrl);
   const thumbnail = new URL(image.url);
@@ -127,7 +127,7 @@ async function enqueuePhoto(srcUrl, sourcePage, origin) {
       return { ok: true, duplicate: true, message: DUPLICATE_MESSAGES[duplicate] };
     }
 
-    const destination = await getDestination();
+    const destination = await getDestination(saveOptions);
     const now = Date.now();
     const job = {
       id: crypto.randomUUID(),

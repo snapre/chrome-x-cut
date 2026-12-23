@@ -75,7 +75,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         frameId: sender.frameId,
         documentUrl: sender.url
       } : null;
-      request = enqueuePhoto(message.srcUrl, message.pageUrl || sender.url, origin);
+      request = enqueuePhoto(message.srcUrl, message.pageUrl || sender.url, origin, {
+        libraryOnly: message.libraryOnly === true
+      });
       break;
     }
     case "X_RETRY_PHOTO":

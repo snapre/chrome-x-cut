@@ -1,7 +1,7 @@
 (function initXPhotoSaver() {
   "use strict";
 
-  const BUTTON_ID = "x-photo-saver-button";
+  const CONTROLS_ID = "x-photo-saver-controls";
   const TOAST_ID = "x-photo-saver-toast";
   const IS_BSKY = location.hostname === "bsky.app";
   const MEDIA_SELECTOR = IS_BSKY ?
@@ -84,34 +84,76 @@
     }
   }
 
-  function createCutButton() {
-    const button = document.createElement("button");
-    button.id = BUTTON_ID;
-    button.className = "x-photo-saver-button";
-    button.type = "button";
-    button.innerHTML = '<span class="x-photo-saver-icon" aria-hidden="true"></span><span aria-live="polite"></span>';
-    setCutFeedback(button);
-    button.addEventListener("click", (event) => {
+  function createControls() {
+    const controls = document.createElement("div");
+    controls.id = CONTROLS_ID;
+    controls.className = "x-photo-saver-controls";
+    controls.setAttribute("role", "group");
+    controls.setAttribute("aria-label", "保存图片");
+
+    const cut = document.createElement("button");
+    cut.id = "x-photo-saver-button";
+    cut.className = "x-photo-saver-button";
+    cut.type = "button";
+    cut.title = "按当前设置保存原图";
+    cut.innerHTML = '<span class="x-photo-saver-icon" aria-hidden="true">↓</span>Cut';
+
+    const photos = document.createElement("button");
+    photos.id = "x-photo-saver-library";
+    photos.className = "x-photo-saver-library";
+    photos.type = "button";
+    photos.title = "保存到「照片」图库，不加入相册";
+    photos.setAttribute("aria-label", photos.title);
+    photos.appendChild(createPhotosIcon());
+
+    const feedback = document.createElement("span");
+    feedback.className = "x-photo-saver-feedback";
+    feedback.setAttribute("role", "status");
+    controls.append(cut, photos, feedback);
+    controls.addEventListener("click", (event) => {
+      const button = event.target.closest("button");
+      if (!button || !activeCandidate) return;
       event.preventDefault();
       event.stopPropagation();
-      saveCandidate(activeCandidate || getBestImageCandidate(), CutShutterSound.prepare());
+      saveCandidate(activeCandidate, CutShutterSound.prepare(), button === photos);
     });
-    getOverlayRoot().appendChild(button);
-    return button;
+    getOverlayRoot().appendChild(controls);
+    return controls;
   }
 
-  function positionButton(button, candidate) {
+  function createPhotosIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 32 32");
+    svg.setAttribute("aria-hidden", "true");
+    const colors = ["#ffac00", "#ffdf00", "#87d731", "#00c8ab", "#2898ff", "#7856e9", "#f33a95", "#ff4737"];
+    colors.forEach((color, i) => {
+      const petal = document.createElementNS(ns, "rect");
+      petal.setAttribute("x", "11.5");
+      petal.setAttribute("y", "0.5");
+      petal.setAttribute("width", "9");
+      petal.setAttribute("height", "14.5");
+      petal.setAttribute("rx", "4.5");
+      petal.setAttribute("fill", color);
+      petal.setAttribute("fill-opacity", "0.82");
+      petal.setAttribute("transform", `rotate(${45 * i} 16 16)`);
+      svg.appendChild(petal);
+    });
+    return svg;
+  }
+
+  function positionControls(controls, candidate) {
     const rect = candidate.rect;
     const minLeft = Math.max(rect.left + BUTTON_MARGIN, BUTTON_MARGIN);
-    const maxLeft = Math.min(rect.right - button.offsetWidth - BUTTON_MARGIN, window.innerWidth - button.offsetWidth - BUTTON_MARGIN);
+    const maxLeft = Math.min(rect.right - controls.offsetWidth - BUTTON_MARGIN, window.innerWidth - controls.offsetWidth - BUTTON_MARGIN);
     // The Bluesky viewer reserves the top-left corner for its image menu.
     const inBskyViewer = IS_BSKY && candidate.element.closest('[role="dialog"]');
     const minTop = Math.max(rect.top + BUTTON_MARGIN, inBskyViewer ? 64 : BUTTON_MARGIN);
-    const maxTop = Math.min(rect.bottom - button.offsetHeight - BUTTON_MARGIN, window.innerHeight - button.offsetHeight - BUTTON_MARGIN);
+    const maxTop = Math.min(rect.bottom - controls.offsetHeight - BUTTON_MARGIN, window.innerHeight - controls.offsetHeight - BUTTON_MARGIN);
     const left = clamp(rect.left + BUTTON_MARGIN, minLeft, maxLeft);
     const top = clamp(rect.top + BUTTON_MARGIN, minTop, maxTop);
-    button.style.left = `${Math.round(left)}px`;
-    button.style.top = `${Math.round(top)}px`;
+    controls.style.left = `${Math.round(left)}px`;
+    controls.style.top = `${Math.round(top)}px`;
   }
 
   function handlePointerMove(event) {
@@ -148,23 +190,23 @@
 
   function showButtonForCandidate(candidate) {
     cancelHide();
-    const button = document.getElementById(BUTTON_ID) || createCutButton();
+    const controls = document.getElementById(CONTROLS_ID) || createControls();
     if (queueFeedbackTimer && !isSameCandidate(activeCandidate, candidate)) {
-      setCutFeedback(button);
+      setCutFeedback(controls);
     }
     activeCandidate = candidate;
-    positionButton(button, candidate);
-    button.classList.add("is-visible");
+    positionControls(controls, candidate);
+    controls.classList.add("is-visible");
   }
 
   function hideButton() {
     activeCandidate = null;
-    const button = document.getElementById(BUTTON_ID);
-    if (button) {
+    const controls = document.getElementById(CONTROLS_ID);
+    if (controls) {
       if (queueFeedbackTimer) {
-        setCutFeedback(button);
+        setCutFeedback(controls);
       }
-      button.classList.remove("is-visible");
+      controls.classList.remove("is-visible");
     }
   }
 
@@ -181,7 +223,7 @@
   }
 
   function isButtonTarget(target) {
-    return target instanceof Element && Boolean(target.closest(`#${BUTTON_ID}`));
+    return target instanceof Element && Boolean(target.closest(`#${CONTROLS_ID}`));
   }
 
   function clamp(value, min, max) {
@@ -195,7 +237,7 @@
     return saveCandidate(getBestImageCandidate(), preparedAudio);
   }
 
-  async function saveCandidate(candidate, preparedAudio) {
+  async function saveCandidate(candidate, preparedAudio, libraryOnly = false) {
     let result;
     try {
       if (!candidate) {
@@ -203,6 +245,7 @@
       }
       result = await sendMessage({
         type: "X_SAVE_PHOTO",
+        libraryOnly,
         srcUrl: candidate.src,
         pageUrl: getCandidatePageUrl(candidate)
       });
@@ -260,7 +303,7 @@
 
   function isExtensionOverlayElement(element) {
     return element instanceof Element && Boolean(element.closest(
-      `#${BUTTON_ID}, #${TOAST_ID}, .x-photo-saver-confetti-canvas`
+      `#${CONTROLS_ID}, #${TOAST_ID}, .x-photo-saver-confetti-canvas`
     ));
   }
 
@@ -464,29 +507,21 @@
       return;
     }
 
-    const button = document.getElementById(BUTTON_ID);
-    if (!button || !isSameCandidate(activeCandidate, candidate)) {
+    const controls = document.getElementById(CONTROLS_ID);
+    if (!controls || !isSameCandidate(activeCandidate, candidate)) {
       if (result.duplicate) showToast(result.message);
       return;
     }
 
-    setCutFeedback(button, result.duplicate ? result.message : "已加入队列");
-    positionButton(button, activeCandidate);
-    queueFeedbackTimer = window.setTimeout(() => {
-      setCutFeedback(button);
-      if (activeCandidate) {
-        positionButton(button, activeCandidate);
-      }
-    }, QUEUE_FEEDBACK_MS);
+    setCutFeedback(controls, result.duplicate ? result.message : "已加入队列");
+    queueFeedbackTimer = window.setTimeout(() => setCutFeedback(controls), QUEUE_FEEDBACK_MS);
   }
 
-  function setCutFeedback(button, label = "") {
+  function setCutFeedback(controls, label = "") {
     window.clearTimeout(queueFeedbackTimer);
     queueFeedbackTimer = 0;
-    button.classList.toggle("is-queued", Boolean(label));
-    button.firstElementChild.textContent = label ? "✓" : "↓";
-    button.lastElementChild.textContent = label || "Cut";
-    button.title = label || "一键保存当前原图";
+    controls.classList.toggle("is-queued", Boolean(label));
+    controls.querySelector(".x-photo-saver-feedback").textContent = label ? `✓ ${label}` : "";
   }
 
   function showToast(message, isError = false) {
@@ -514,8 +549,8 @@
       return;
     }
 
-    const button = document.getElementById(BUTTON_ID);
-    const rect = button?.classList.contains("is-visible") ? button.getBoundingClientRect() : null;
+    const controls = document.getElementById(CONTROLS_ID);
+    const rect = controls?.classList.contains("is-visible") ? controls.getBoundingClientRect() : null;
     const origin = rect ? {
       x: rect.left + rect.width / 2,
       y: rect.top + rect.height / 2

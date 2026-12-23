@@ -106,6 +106,49 @@ async function waitFor(condition) {
   assert.fail("Timed out waiting for the queue");
 }
 
+test("library button bypasses the selected album for one job and shares Cut deduplication", async () => {
+  const worker = startWorker();
+  worker.options.keepFileAfterPhotosImport = true;
+  const library = { libraryOnly: true };
+  const [first, duplicate] = await Promise.all([
+    worker.enqueuePhoto(photoUrl("library"), pageUrl, origin, library),
+    worker.enqueue("library")
+  ]);
+  assert.ok(first.jobId);
+  assert.equal(duplicate.message, "已在队列中");
+  await worker.enqueue("regular");
+  await waitFor(() => worker.imports.length === 1);
+  const { albumId, albumName, keepFile } = worker.imports[0].payload;
+  assert.deepEqual({ albumId, albumName, keepFile }, { albumId: "", albumName: "", keepFile: true });
+  worker.imports[0].reply({ ok: true, imported: true });
+  await waitFor(() => worker.imports.length === 2);
+  assert.equal(worker.imports[1].payload.albumId, "first");
+  assert.equal(worker.imports[1].payload.albumName, "First");
+  worker.imports[1].reply({ ok: true, imported: true });
+  await waitFor(() => worker.jobs().every((job) => job.status === "success"));
+  assert.equal((await worker.enqueuePhoto(photoUrl("regular"), pageUrl, origin, library)).message, "已保存过");
+  assert.equal(worker.jobs().length, 2);
+});
+
+test("library button bypasses download mode and preserves the library destination on retry", async () => {
+  const worker = startWorker([], "download");
+  const { jobId } = await worker.enqueuePhoto(photoUrl("library"), pageUrl, origin, { libraryOnly: true });
+  await waitFor(() => worker.imports.length === 1);
+  assert.equal(worker.downloads.size, 0);
+  assert.deepEqual(worker.jobs()[0].destination, { mode: "photos", albumId: "", albumName: "", keepFile: false });
+  worker.imports[0].reply({ ok: false, error: "network failure" });
+  await waitFor(() => worker.jobs()[0].status === "failed");
+  await worker.retry(jobId, false);
+  await waitFor(() => worker.imports.length === 2);
+  assert.equal(worker.imports[1].payload.albumId, "");
+  worker.imports[1].reply({ ok: true, imported: true });
+  await worker.enqueue("download");
+  await waitFor(() => worker.downloads.size === 1);
+  assert.equal(worker.jobs()[1].destination.mode, "download");
+  worker.completeDownload(1);
+  await waitFor(() => worker.jobs().every((job) => job.status === "success"));
+});
+
 test("Bluesky sends a full-size JPEG to Photos and recognizes its thumbnail after restart", async () => {
   const worker = startWorker();
   const post = "https://bsky.app/profile/example.com/post/3n2m24be4e223";
