@@ -91,11 +91,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     case "X_RETRY_PHOTO":
     case "X_RETRY_FAILED_PHOTOS":
+    case "X_CANCEL_SAVE":
+    case "X_LOOKUP_PHOTO_SIZE":
       if (sender.url !== chrome.runtime.getURL("src/popup.html")) {
         return undefined;
       }
-      request = message.type === "X_RETRY_FAILED_PHOTOS" ?
-        retryFailedPhotos() : retryPhoto(message.jobId, message.useCurrentDestination);
+      if (message.type === "X_CANCEL_SAVE") request = cancelPhoto(message.jobId);
+      else if (message.type === "X_LOOKUP_PHOTO_SIZE") request = lookupPhotoSize(message.jobId);
+      else if (message.type === "X_RETRY_FAILED_PHOTOS") request = retryFailedPhotos();
+      else request = retryPhoto(message.jobId, message.useCurrentDestination);
       break;
     default:
       return undefined;

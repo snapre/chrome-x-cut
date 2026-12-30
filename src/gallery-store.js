@@ -54,7 +54,8 @@ const CutGalleryStore = (() => {
         const { id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination, sizeBytes } = record;
         const kind = record.kind || "photo";
         const mediaKey = kind === "video" ? record.mediaKey : XPhotoSaverUrlUtils.getMediaKey(thumbnail) || undefined;
-        store.put({ id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination, mediaKey, kind, sizeBytes });
+        store.put({ id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination, mediaKey, kind,
+          sizeBytes, sizeFromSource: record.sizeFromSource });
       }
     });
   }

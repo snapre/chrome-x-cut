@@ -1,6 +1,7 @@
 const QUEUE_KEY = "cutJobs";
 const QUEUE_ALARM = "cut-queue";
 const MAX_SUCCESS_RECORDS = 100;
+const MAX_CANCELLED_RECORDS = 20;
 const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
 const PHOTOS_TIMEOUT_MS = 3 * 60_000;
 const VIDEO_TIMEOUT_MS = 13 * 60_000;
@@ -18,6 +19,8 @@ const DUPLICATE_MESSAGES = {
 let queueWrites = Promise.resolve();
 let processing = false;
 let wakeRequested = false;
+let nativeTransfer;
+let retryWait;
 
 chrome.downloads.onChanged.addListener((delta) => {
   if (delta.state) {
@@ -45,6 +48,9 @@ function withQueue(operation) {
 }
 
 async function writeQueue(jobs) {
+  const expired = new Set(jobs.filter((job) => job.status === "cancelled")
+    .sort((a, b) => b.updatedAt - a.updatedAt).slice(MAX_CANCELLED_RECORDS));
+  if (expired.size) jobs = jobs.filter((job) => !expired.has(job));
   const successes = jobs.filter((job) => job.status === "success")
     .sort((a, b) => b.updatedAt - a.updatedAt);
   const older = successes.slice(MAX_SUCCESS_RECORDS);
@@ -213,10 +219,87 @@ function createPhotoJob({ srcUrl, pageUrl: sourcePage, kind, poster, mediaId, au
   };
 }
 
+function usesNativeHost(job) {
+  return job.destination.mode === "photos" || job.hls || job.audioUrl;
+}
+
+function downloadSize(item) {
+  return [item.fileSize, item.bytesReceived, item.totalBytes].find((n) => Number.isSafeInteger(n) && n > 0);
+}
+
+// Older successful jobs kept a thumbnail and (for Chrome) a download ID.
+// Only query a single image on request. Never use thumbnail bytes as the original size.
+async function lookupPhotoSize(jobId) {
+  const job = await withQueue((jobs) => jobs.find((item) => item.id === jobId));
+  if (job?.status !== "success" || job.kind === "video" || !job.thumbnail) {
+    throw new Error("这条记录无法查询原图大小。");
+  }
+  if (job.sizeBytes > 0) return { ok: true, sizeBytes: job.sizeBytes };
+  let sizeBytes;
+  if (Number.isInteger(job.downloadId)) {
+    const [item] = await chrome.downloads.search({ id: job.downloadId });
+    if (item?.state === "complete" && XPhotoSaverUrlUtils.getMediaKey(item.url) === getJobMediaKey(job)) {
+      sizeBytes = downloadSize(item);
+    }
+  }
+  const sizeFromSource = !sizeBytes;
+  if (sizeFromSource) {
+    try {
+      const original = XPhotoSaverUrlUtils.normalizeMediaImageUrl(job.thumbnail, job.pageUrl);
+      const url = new URL(original.url);
+      if (url.username || url.password || url.port) throw new Error();
+      const response = await fetch(url, {
+        method: "HEAD", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+        signal: AbortSignal.timeout(8000)
+      });
+      sizeBytes = Number(response.headers.get("content-length"));
+      if (response.status !== 200 || !/^image\//i.test(response.headers.get("content-type")) ||
+          !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0) throw new Error();
+    } catch {
+      throw new Error("无法查询原图大小，链接可能已过期或服务器未提供文件长度。");
+    }
+  }
+  await withQueue(async (jobs) => {
+    const current = jobs.find((item) => item.id === jobId);
+    if (!current || current.sizeBytes) return;
+    current.sizeBytes = sizeBytes;
+    if (sizeFromSource) current.sizeFromSource = true;
+    await writeQueue(jobs);
+  });
+  return { ok: true, sizeBytes };
+}
+
+async function cancelPhoto(jobId) {
+  await withQueue(async (jobs) => {
+    const job = jobs.find((item) => item.id === jobId);
+    if (!job || !["queued", "saving"].includes(job.status)) {
+      throw new Error("这项任务已结束。");
+    }
+    if (job.cancelRequested) return;
+    if (job.status === "queued") {
+      Object.assign(job, { status: "cancelled", updatedAt: Date.now() });
+    } else {
+      // A request is not a cancellation until the downloader confirms it.
+      // A completed file or a Photos import already in progress can win the race.
+      if (usesNativeHost(job)) {
+        if (nativeTransfer?.id !== jobId || !nativeTransfer.cancellable) {
+          throw new Error("当前阶段无法取消保存。");
+        }
+        nativeTransfer.port.postMessage({ action: "cancel" });
+      }
+      job.cancelRequested = true;
+    }
+    await writeQueue(jobs);
+  });
+  if (retryWait?.id === jobId) retryWait.end();
+  wakeQueue();
+  return { ok: true };
+}
+
 async function retryPhoto(jobId, useCurrentDestination) {
   const result = await withQueue(async (jobs) => {
     const job = jobs.find((item) => item.id === jobId);
-    if (!job || !["failed", "uncertain"].includes(job.status)) {
+    if (!job || !["failed", "uncertain", "cancelled"].includes(job.status)) {
       throw new Error("这条记录当前无法重试。");
     }
 
@@ -329,6 +412,9 @@ async function processQueue() {
 }
 
 async function processJob(job) {
+  if (job.cancelRequested && !usesNativeHost(job)) {
+    return cancelBrowserDownload(job);
+  }
   if (job.retryAt) {
     await retryBrowserDownload(job);
     return;
@@ -343,13 +429,15 @@ async function processJob(job) {
     return;
   }
 
-  if (job.destination.mode === "photos" || job.hls || job.audioUrl) {
+  if (usesNativeHost(job)) {
     // The helper retries individual transfers before importing. Never replay
     // an entire native request here, particularly after a port disconnect.
     const result = await importQueuedPhoto(job).catch((error) => ({ error: error.message }));
     if (result.sizeBytes) job.sizeBytes = result.sizeBytes;
     if (result.ok && (job.destination.mode === "photos" ? result.imported : result.downloaded)) {
       await finishJob(job, "success");
+    } else if (result.cancelled) {
+      await finishJob(job, "cancelled");
     } else {
       const status = result.uncertain ? "uncertain" : "failed";
       await finishJob(job, status, describeFailure(job, result.error));
@@ -371,7 +459,7 @@ async function startBrowserDownload(job) {
   } catch (error) {
     return handleDownloadError(job, error.message);
   }
-  await saveDownloadState(job);
+  if (!await saveDownloadState(job)) return;
   // A small file can finish before its ID is recorded.
   await reconcileDownload(job);
 }
@@ -379,11 +467,21 @@ async function startBrowserDownload(job) {
 function saveDownloadState(job) {
   return withQueue(async (jobs) => {
     const current = jobs.find((item) => item.id === job.id);
+    // Always record a newly issued ID, even if cancellation arrived while
+    // Chrome was starting the transfer. Never start/resume a retry afterwards.
+    if (current.cancelRequested) {
+      if (Number.isInteger(job.downloadId) && current.downloadId !== job.downloadId) {
+        current.downloadId = job.downloadId;
+        await writeQueue(jobs);
+      }
+      return false;
+    }
     for (const key of ["downloadId", "retryAt", "autoRetries"]) {
       if (job[key] === undefined) delete current[key];
       else current[key] = job[key];
     }
     await writeQueue(jobs);
+    return true;
   });
 }
 
@@ -392,6 +490,7 @@ function downloadDeadline(job) {
 }
 
 async function handleDownloadError(job, error) {
+  if (error === "USER_CANCELED") return finishJob(job, "cancelled");
   const count = job.autoRetries || 0;
   const delay = DOWNLOAD_RETRY_DELAYS[count] || 0;
   const retryAt = Date.now() + delay;
@@ -408,18 +507,24 @@ async function handleDownloadError(job, error) {
 
 async function retryBrowserDownload(job) {
   const wait = job.retryAt - Date.now();
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(wait, DOWNLOAD_RETRY_DELAYS.at(-1))));
+  if (wait > 0) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, Math.min(wait, DOWNLOAD_RETRY_DELAYS.at(-1)));
+      retryWait = { id: job.id, end: () => { clearTimeout(timer); resolve(); } };
+    });
+    retryWait = null;
+  }
   delete job.retryAt;
   if (Number.isInteger(job.downloadId)) {
     // The user or browser may already have resumed, cancelled or finished it.
     const [item] = await chrome.downloads.search({ id: job.downloadId });
     if (item?.state !== "interrupted" || !TRANSIENT_DOWNLOAD_ERRORS.has(item.error)) {
       job.autoRetries -= 1;
-      await saveDownloadState(job);
+      if (!await saveDownloadState(job)) return;
       return reconcileDownload(job);
     }
     if (item.canResume && Date.now() < downloadDeadline(job)) {
-      await saveDownloadState(job);
+      if (!await saveDownloadState(job)) return;
       // Re-check the actual state even if Chrome refuses to resume the item.
       await chrome.downloads.resume(job.downloadId).catch(() => {});
       return reconcileDownload(job);
@@ -429,8 +534,26 @@ async function retryBrowserDownload(job) {
   // Record that the prior download is no longer active before creating a new
   // one. If the worker stops before it records the new ID, do not duplicate it.
   delete job.downloadId;
-  await saveDownloadState(job);
+  if (!await saveDownloadState(job)) return;
   return startBrowserDownload(job);
+}
+
+async function cancelBrowserDownload(job) {
+  if (!Number.isInteger(job.downloadId)) {
+    // A failed launch in backoff never started a transfer. Otherwise a worker
+    // restart could have lost an ID between starting and persisting a download.
+    if (job.retryAt) return finishJob(job, "cancelled");
+    return finishJob(job, "uncertain", "无法确认下载结果，请检查下载目录。");
+  }
+  const id = job.downloadId;
+  let [item] = await chrome.downloads.search({ id });
+  if (item?.state === "in_progress" || item?.canResume) {
+    await chrome.downloads.cancel(id).catch(() => {});
+    [item] = await chrome.downloads.search({ id });
+  }
+  if (item?.state === "complete") return finishDownload(job, item);
+  if (item?.state === "interrupted") return finishJob(job, "cancelled");
+  return finishJob(job, "uncertain", "未能确认下载已取消，请检查 Chrome 下载记录。");
 }
 
 async function reconcileDownload(job) {
@@ -459,7 +582,7 @@ function finishDownload(job, item) {
   if (job.kind === "video" && (/^(text\/|image\/|application\/(json|.*mpegurl))/i.test(item.mime) || item.fileSize === 0)) {
     return finishJob(job, "failed", "下载结果不是有效视频，请打开原帖重新 Cut。");
   }
-  job.sizeBytes = [item.fileSize, item.bytesReceived, item.totalBytes].find((n) => Number.isSafeInteger(n) && n > 0);
+  job.sizeBytes = downloadSize(item);
   return finishJob(job, "success");
 }
 
@@ -467,6 +590,7 @@ async function finishJob(job, status, error = "") {
   await withQueue(async (jobs) => {
     const current = jobs.find((item) => item.id === job.id);
     Object.assign(current, { status, error, updatedAt: Date.now() });
+    delete current.cancelRequested;
     delete current.retryAt;
     if (job.autoRetries) current.autoRetries = job.autoRetries;
     if (Number.isSafeInteger(job.sizeBytes) && job.sizeBytes > 0) current.sizeBytes = job.sizeBytes;
@@ -520,8 +644,10 @@ function describeFailure(job, error) {
 function importQueuedPhoto(job) {
   // A native port keeps the worker alive while Photos downloads and imports.
   let reported = false;
+  let transferTotal;
   return new Promise((resolve) => {
     const port = chrome.runtime.connectNative(HOST_NAME);
+    nativeTransfer = { id: job.id, port, cancellable: false };
     const downloadOnly = job.destination.mode === "download";
     const check = downloadOnly ? "下载目录" : "图库";
     const timer = setTimeout(() => {
@@ -529,18 +655,27 @@ function importQueuedPhoto(job) {
       resolve({ uncertain: true, error: "保存超时，请先检查" + check + "。" });
     }, job.kind === "video" ? VIDEO_TIMEOUT_MS : PHOTOS_TIMEOUT_MS);
     port.onMessage.addListener((response) => {
+      if (nativeTransfer?.port !== port) return;
       // Progress frames keep the same port and deadline. Only the final
       // response can complete the job. Keep transient counts out of cutJobs.
       if (response?.type === "progress") {
         const { stage, completed, total, unit } = response;
         if (!["downloading", "merging", "importing", "retrying"].includes(stage)) return;
         const cutProgress = { jobId: job.id, startedAt: job.startedAt, stage, completed, total, unit };
+        nativeTransfer.cancellable = response.cancellable === true && stage !== "importing";
+        if (nativeTransfer.cancellable) cutProgress.cancellable = true;
         if (stage === "retrying") {
           cutProgress.attempt = response.attempt;
           cutProgress.delay = response.delay;
           job.autoRetries = Math.max(job.autoRetries || 0, response.attempt);
+          // A direct GET restarts from zero. Keep its known length, not the
+          // bytes from the failed attempt that the helper just discarded.
+          if (transferTotal && !unit) cutProgress.totalBytes = transferTotal;
         }
-        if (Number.isSafeInteger(response.downloadedBytes)) cutProgress.downloadedBytes = response.downloadedBytes;
+        if (unit === "bytes" && Number.isSafeInteger(total)) transferTotal = total;
+        for (const key of ["downloadedBytes", "totalBytes", "estimatedTotalBytes"]) {
+          if (Number.isSafeInteger(response[key]) && response[key] >= 0) cutProgress[key] = response[key];
+        }
         if (Number.isSafeInteger(response.sizeBytes) && response.sizeBytes > 0) {
           cutProgress.sizeBytes = job.sizeBytes = response.sizeBytes;
         }
@@ -568,6 +703,7 @@ function importQueuedPhoto(job) {
     try {
       port.postMessage({
         reportProgress: true,
+        allowCancel: true,
         ...(job.kind === "video" ? { kind: "video", audioUrl: job.audioUrl } : {}),
         ...(downloadOnly ? { action: "downloadVideo", subdirectory: job.destination.subdirectory } : {}),
         url: job.url,
@@ -582,6 +718,7 @@ function importQueuedPhoto(job) {
       resolve({ uncertain: true, error: error.message });
     }
   }).finally(() => {
+    nativeTransfer = null;
     if (reported) return chrome.storage.session.remove("cutProgress").catch(console.error);
   });
 }

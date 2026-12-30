@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import select
 import shutil
 import struct
 import subprocess
@@ -66,6 +67,56 @@ JSON.stringify(albums.map(album => ({ id: album.id(), name: album.name() })));
 """
 
 
+class SaveCancelled(Exception):
+    pass
+
+
+class CancelPort:
+    """One serial save per native port, possibly shared by several HLS workers."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+
+    def check(self):
+        # Only one worker may consume the cancel frame. EOF also stops staging
+        # if the client disappears. Never poll once a file has been published.
+        with self.lock:
+            if self.cancelled.is_set():
+                raise SaveCancelled()
+            if select.select([sys.stdin], [], [], 0)[0]:
+                message = read_message()
+                if message is None or message.get("action") == "cancel":
+                    self.cancelled.set()
+                    raise SaveCancelled()
+
+    def wait(self, delay):
+        end = time.monotonic() + delay
+        while True:
+            self.check()
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            self.cancelled.wait(min(PROGRESS_INTERVAL, remaining))
+
+
+# The host processes one request at a time. Its subprocesses and HLS workers
+# have all exited before main() accepts another request on the same port.
+cancel_port = None
+
+
+def run_request(message):
+    global cancel_port
+    if message.get("allowCancel") is True and message.get("reportProgress") is True:
+        cancel_port = CancelPort()
+    try:
+        return handle_message(message)
+    except SaveCancelled:
+        return {"ok": False, "cancelled": True}
+    finally:
+        cancel_port = None
+
+
 def main():
     log_event("host started")
     while True:
@@ -74,8 +125,11 @@ def main():
             if message is None:
                 log_event("stdin closed")
                 break
+            if message.get("action") == "cancel":
+                # A late request cannot undo a committed file or Photos import.
+                continue
             log_event("message received")
-            send_message(handle_message(message))
+            send_message(run_request(message))
         except BrokenPipeError:
             # The extension disconnected while the transfer was in progress.
             break
@@ -84,8 +138,22 @@ def main():
             send_message({"ok": False, "error": str(error)})
 
 
+def read_frame_bytes(size):
+    # Do not read ahead into a subsequent cancel frame: select() only sees
+    # bytes still in the underlying pipe, not Python's buffered reader.
+    data = bytearray()
+    while len(data) < size:
+        chunk = sys.stdin.buffer.read1(size - len(data))
+        if not chunk:
+            if data:
+                raise EOFError("Incomplete native message.")
+            break
+        data.extend(chunk)
+    return data
+
+
 def read_message():
-    raw_length = sys.stdin.buffer.read(4)
+    raw_length = read_frame_bytes(4)
     if not raw_length:
         return None
 
@@ -93,7 +161,7 @@ def read_message():
     if message_length <= 0 or message_length > 1024 * 1024:
         raise ValueError("Invalid native message length.")
 
-    raw_message = sys.stdin.buffer.read(message_length)
+    raw_message = read_frame_bytes(message_length)
     return json.loads(raw_message.decode("utf-8"))
 
 
@@ -143,6 +211,8 @@ class SaveProgress:
 
     def _publish(self, stage, **fields):
         message = {"type": "progress", "stage": stage, **fields}
+        if cancel_port is not None:
+            message["cancellable"] = stage != "importing"
         if message == self.previous:
             return
         now = time.monotonic()
@@ -150,6 +220,8 @@ class SaveProgress:
         if (stage == self.previous.get("stage") and fields.get("unit") == self.previous.get("unit")
                 and fields.get("attempt") == self.previous.get("attempt")
                 and fields.get("total") == self.previous.get("total")
+                and fields.get("totalBytes") == self.previous.get("totalBytes")
+                and ("estimatedTotalBytes" in fields) == ("estimatedTotalBytes" in self.previous)
                 and fields.get("completed") != fields.get("total")
                 and now - self.sent_at < PROGRESS_INTERVAL):
             return
@@ -359,6 +431,8 @@ def download_image(url, target_path, progress=None):
             redirect = download_with_retries(url, partial_path, deadline, progress=progress,
                                              on_bytes=progress.downloaded if progress else None)
             if not redirect:
+                if cancel_port:
+                    cancel_port.check()
                 partial_path.replace(target_path)
                 return target_path
             url = validate_url(redirect)
@@ -375,32 +449,54 @@ def transfer_size(headers):
     return int(match[1]) if match else None
 
 
+def run_transfer_process(command, timeout, sample=None, text=True):
+    # Keep checking the control port even if a server has stopped sending data
+    # or FFmpeg has not produced output. Reap each child before staging cleanup.
+    if not sample and not cancel_port:
+        return subprocess.run(command, capture_output=True, text=text, timeout=timeout)
+    if cancel_port:
+        cancel_port.check()
+    end = time.monotonic() + timeout
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=text) as process:
+        try:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=min(PROGRESS_INTERVAL, end - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    if cancel_port:
+                        cancel_port.check()
+                    if time.monotonic() >= end:
+                        raise
+                    if sample:
+                        sample()
+                else:
+                    if cancel_port:
+                        cancel_port.check()
+                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def run_curl(command, partial_path, timeout, on_bytes):
     if not on_bytes:
-        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        return run_transfer_process(command, timeout)
 
     # Sample the same GET curl is writing. No HEAD request or extra body copy.
     # Headers stay in the private staging directory and never reach Chrome.
     with tempfile.NamedTemporaryFile(dir=partial_path.parent) as headers:
         command[2:2] = ["--dump-header", headers.name]
         partial_path.unlink(missing_ok=True)  # Drop any previous redirect body.
-        end = time.monotonic() + timeout
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-            total = None
-            try:
-                while True:
-                    try:
-                        stdout, stderr = process.communicate(timeout=min(PROGRESS_INTERVAL, end - time.monotonic()))
-                        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-                    except subprocess.TimeoutExpired:
-                        if time.monotonic() >= end:
-                            raise
-                        if partial_path.is_file():
-                            total = total or transfer_size(headers)
-                            on_bytes(partial_path.stat().st_size, total)
-            finally:
-                if process.poll() is None:
-                    process.kill()
+        total = None
+
+        def sample():
+            nonlocal total
+            if partial_path.is_file():
+                total = total or transfer_size(headers)
+                on_bytes(partial_path.stat().st_size, total)
+
+        return run_transfer_process(command, timeout, sample)
 
 
 class TransientDownloadError(RuntimeError):
@@ -421,7 +517,10 @@ def download_with_retries(url, path, deadline, kind="image", byte_range=None, on
             path.unlink(missing_ok=True)
             if progress:
                 progress.retry(attempt + 1, delay)
-            time.sleep(delay)
+            if cancel_port:
+                cancel_port.wait(delay)
+            else:
+                time.sleep(delay)
             if progress:
                 progress.retry()
 
@@ -554,11 +653,15 @@ def hls_tracks(url, path, deadline, progress=None):
             bitrate = int(attributes.get("BANDWIDTH", "0"))
             if index + 1 >= len(lines) or lines[index + 1].startswith("#"):
                 raise ValueError("Missing video rendition URL.")
-            variants.append((pixels, bitrate, lines[index + 1], attributes.get("AUDIO")))
+            variants.append((pixels, bitrate, lines[index + 1], attributes))
     if not variants:
-        return [(base, lines)]
+        return [(base, lines)], 0
 
-    _, _, video_uri, group = max(variants, key=lambda variant: variant[:2])
+    _, bitrate, video_uri, attributes = max(variants, key=lambda variant: variant[:2])
+    group = attributes.get("AUDIO")
+    average = attributes.get("AVERAGE-BANDWIDTH", "")
+    if re.fullmatch(r"[1-9][0-9]{0,9}", average):
+        bitrate = int(average)
     tracks = [read_playlist(urllib.parse.urljoin(base, video_uri), path, deadline, progress)]
     if group:
         choices = [item for item in audio if item.get("GROUP-ID") == group]
@@ -567,7 +670,7 @@ def hls_tracks(url, path, deadline, progress=None):
         selected = max(choices, key=lambda item: (item.get("DEFAULT") == "YES", item.get("AUTOSELECT") == "YES"))
         if selected.get("URI"):
             tracks.append(read_playlist(urllib.parse.urljoin(base, selected["URI"]), path, deadline, progress))
-    return tracks
+    return tracks, bitrate
 
 
 def hls_segments(base, lines):
@@ -613,6 +716,64 @@ def hls_segments(base, lines):
     return parts
 
 
+class HlsTrackSize:
+    """Count declared ranges exactly and sample media bytes per second per track."""
+
+    def __init__(self, parts, lines):
+        self.parts = iter(parts)
+        self.unknown = sum(interval is None for _, interval in parts)
+        self.known = sum(interval[1] - interval[0] + 1 for _, interval in parts if interval)
+        # The initialization segment has bytes but no playback duration. Ignore
+        # absent or malformed timing metadata rather than guessing from its size.
+        times = [0] if any(line.startswith("#EXT-X-MAP:") for line in lines) else []
+        for line in lines:
+            if line.startswith("#EXTINF:"):
+                value = line.partition(":")[2].partition(",")[0].strip()
+                if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,12})?", value) or float(value) <= 0:
+                    times = []
+                    break
+                times.append(float(value))
+        self.duration = sum(times) if len(times) == len(parts) else 0
+        self.times = iter(times)
+        self.remaining = sum(t for t, (_, interval) in zip(times, parts) if interval is None)
+        self.sample_bytes = self.elapsed = 0
+
+    def add(self, size):
+        seconds = next(self.times) if self.duration else 0
+        if next(self.parts)[1] is None:
+            self.unknown -= 1
+            self.known += size
+            self.remaining -= seconds
+        if seconds:
+            self.sample_bytes += size
+            self.elapsed += seconds
+
+    def projected(self):
+        if not self.unknown:
+            return self.known
+        if not self.elapsed:
+            return 0
+        return self.known + round(self.sample_bytes * self.remaining / self.elapsed)
+
+
+def hls_size_fields(sizes, bitrate):
+    known = sum(track.known for track in sizes)
+    if not any(track.unknown for track in sizes):
+        return {"totalBytes": known}
+    # Variant bandwidth includes the selected audio. Use that aggregate only
+    # until every track can be projected from its own samples or ranges.
+    projected = [track.projected() for track in sizes]
+    if all(projected):
+        estimate = sum(projected)
+    elif 0 < bitrate <= 10**10:
+        estimate = round(sizes[0].duration * bitrate / 8)
+    else:
+        return {}
+    if known < estimate <= MAX_VIDEO_BYTES * len(sizes):
+        return {"estimatedTotalBytes": estimate}
+    return {}
+
+
 def download_track(parts, path, deadline, on_segment=None, progress=None):
     # Concatenate the verified VOD segments in playlist order. Neither the
     # remote playlist nor any URL it contains will ever be parsed by ffmpeg.
@@ -654,7 +815,7 @@ def remux_video(tracks, output, deadline, ffmpeg):
     command.extend(["-map", "0:v:0", "-map", "1:a:0" if len(tracks) == 2 else "0:a:0?",
                     "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(output)])
     try:
-        result = subprocess.run(command, capture_output=True, timeout=max(1, deadline - time.monotonic()))
+        result = run_transfer_process(command, max(1, deadline - time.monotonic()), text=False)
     except subprocess.TimeoutExpired:
         raise RuntimeError("Video remux timed out.") from None
     if result.returncode:
@@ -708,7 +869,7 @@ def download_video(url, target, audio_url=None, progress=None):
         root = Path(directory)
         output = root / "result.mp4"
         if hls:
-            playlists = hls_tracks(url, root / "playlist", deadline, progress)
+            playlists, bitrate = hls_tracks(url, root / "playlist", deadline, progress)
             parts = [hls_segments(*track) for track in playlists]
             total = sum(map(len, parts))
             completed = downloaded = 0
@@ -716,12 +877,14 @@ def download_video(url, target, audio_url=None, progress=None):
             def segment_saved(size):
                 nonlocal completed, downloaded
                 if size:
+                    sizes[index].add(size)
                     completed += 1
                     downloaded += size
                 progress.report("downloading", unit="segments", completed=completed, total=total,
-                                downloadedBytes=downloaded)
+                                downloadedBytes=downloaded, **hls_size_fields(sizes, bitrate))
 
             if progress:
+                sizes = [HlsTrackSize(segments, lines) for segments, (_, lines) in zip(parts, playlists)]
                 segment_saved(0)
             tracks = []
             for index, segments in enumerate(parts):
@@ -747,6 +910,8 @@ def download_video(url, target, audio_url=None, progress=None):
                 progress.report("merging", downloadedBytes=sum(track.stat().st_size for track in tracks))
             remux_video(tracks, output, deadline, ffmpeg)
         check_video(output)
+        if cancel_port:
+            cancel_port.check()
         # Stage beside the final file and publish atomically without ever
         # overwriting an existing download, including a symlink.
         for index in range(10000):

@@ -32,6 +32,7 @@
     queued: "排队中",
     saving: "保存中",
     success: "成功",
+    cancelled: "已取消",
     failed: "失败",
     uncertain: "待确认"
   };
@@ -253,7 +254,15 @@
     const summary = [];
     if (pending) summary.push(`${pending} 项待保存`);
     if (issues) summary.push(`${issues} 项待处理`);
+    const saved = jobs.filter((job) => job.status === "success");
+    const measured = saved.filter((job) => job.sizeBytes > 0);
+    if (measured.length) {
+      const bytes = measured.reduce((sum, job) => sum + job.sizeBytes, 0);
+      summary.push(`已保存 ${formatBytes(bytes)}${measured.length < saved.length ? "（部分）" : ""}`);
+    }
     historySummary.textContent = summary.join(" · ");
+    historySummary.title = measured.length ?
+      `最近 ${saved.length} 条成功记录中，${measured.length} 条有大小数据。未计入归档和下载中的文件。` : "";
     retryFailedButton.hidden = !jobs.some((job) => job.status === "failed");
     emptyHistory.hidden = jobs.length > 0;
     const sorted = [...jobs].sort((a, b) => Number(b.status === "saving") - Number(a.status === "saving") ||
@@ -314,8 +323,13 @@
     const state = document.createElement("span");
     state.className = "history-state";
     state.dataset.state = job.status;
-    state.textContent = statusLabels[job.status];
+    state.textContent = job.cancelRequested ? "取消中…" : statusLabels[job.status];
     heading.append(filename, state);
+    let cancel;
+    if (job.status === "queued" || job.status === "saving") {
+      cancel = makeCancelButton(job);
+      heading.appendChild(cancel);
+    }
 
     const meta = document.createElement("div");
     meta.className = "history-meta";
@@ -334,9 +348,11 @@
     if (job.sizeBytes > 0) {
       const size = document.createElement("span");
       size.className = "history-size";
-      size.textContent = formatBytes(job.sizeBytes);
+      size.textContent = (job.sizeFromSource ? "原图 " : "") + formatBytes(job.sizeBytes);
       size.title = `${job.sizeBytes.toLocaleString()} 字节`;
       meta.appendChild(size);
+    } else if (job.status === "success" && job.kind !== "video" && job.thumbnail) {
+      meta.appendChild(makeSizeButton(job));
     }
     info.append(heading, meta);
 
@@ -350,12 +366,15 @@
       size.className = "history-size";
       transfer.append(bar, size);
       info.appendChild(transfer);
-      progressView = { job, state, bar, size };
+      progressView = { job, state, bar, size, cancel };
       if (job.retryAt) {
         updateProgress(progressView, { stage: "retrying", attempt: job.autoRetries });
+        if (Number.isInteger(job.downloadId)) pollDownload(progressView);
       } else if (Number.isInteger(job.downloadId)) {
         pollDownload(progressView);
       } else {
+        // Native cancellation needs a cooperating helper on this exact port.
+        cancel.hidden = Boolean(job.cancelRequested || job.destination.mode === "photos" || job.hls || job.audioUrl);
         showNativeProgress();
       }
     }
@@ -367,7 +386,7 @@
       info.appendChild(error);
     }
 
-    if (job.status === "failed" || job.status === "uncertain") {
+    if (["failed", "uncertain", "cancelled"].includes(job.status)) {
       const actions = document.createElement("div");
       actions.className = "history-actions";
       actions.appendChild(makeRetryButton(job, false));
@@ -388,6 +407,7 @@
   function showNativeProgress() {
     const job = progressView?.job;
     if (!job || !nativeProgress || nativeProgress.jobId !== job.id || nativeProgress.startedAt !== job.startedAt) return;
+    progressView.cancel.hidden = job.cancelRequested || !nativeProgress.cancellable;
     updateProgress(progressView, nativeProgress);
   }
 
@@ -395,6 +415,11 @@
   async function pollDownload(view) {
     try {
       const [item] = await chrome.downloads.search({ id: view.job.downloadId });
+      if (view === progressView && view.job.retryAt && item) {
+        updateProgress(view, { stage: "retrying", attempt: view.job.autoRetries, totalBytes: item.totalBytes,
+          downloadedBytes: item.canResume ? item.bytesReceived : undefined });
+        return;
+      }
       if (view !== progressView || !item || item.state !== "in_progress") return;
       updateProgress(view, {
         stage: item.paused ? "paused" : "downloading", unit: "bytes",
@@ -406,8 +431,8 @@
     if (view === progressView) downloadTimer = window.setTimeout(() => pollDownload(view), 400);
   }
 
-  function updateProgress({ bar, state, size }, progress) {
-    const { stage, completed, total, unit, attempt, downloadedBytes, sizeBytes } = progress;
+  function updateProgress({ job, bar, state, size }, progress) {
+    const { stage, completed, total, unit, attempt, downloadedBytes, totalBytes, estimatedTotalBytes, sizeBytes } = progress;
     const label = stage === "retrying" ? `自动重试 ${attempt}/3` :
       { downloading: "下载中", paused: "已暂停", merging: "合并中", importing: "导入中" }[stage];
     const measured = ["downloading", "paused", "retrying"].includes(stage) && Number.isFinite(completed) && completed >= 0;
@@ -425,8 +450,20 @@
       bar.removeAttribute("value");
       if (measured && completed && unit === "bytes") amount = `已下载 ${formatBytes(completed)}`;
     }
-    if (downloadedBytes > 0) amount = `已下载 ${formatBytes(downloadedBytes)}`;
+    if (totalBytes > 0 && !Number.isSafeInteger(downloadedBytes)) {
+      amount = `共 ${formatBytes(totalBytes)}`;
+    } else if (Number.isSafeInteger(downloadedBytes)) {
+      const bytes = formatBytes(downloadedBytes);
+      if (totalBytes > 0 && totalBytes >= downloadedBytes) {
+        amount = `${bytes} / ${formatBytes(totalBytes)}`;
+      } else if (estimatedTotalBytes > downloadedBytes) {
+        amount = `${bytes} / 约 ${formatBytes(estimatedTotalBytes)}`;
+      } else if (downloadedBytes > 0) {
+        amount = `已下载 ${bytes}`;
+      }
+    }
     if (sizeBytes > 0) amount = formatBytes(sizeBytes);
+    if (job.cancelRequested && stage !== "importing") text = "取消中…";
     size.textContent = amount;
     detail = [detail, amount].filter(Boolean).join(" · ");
     state.textContent = text;
@@ -435,12 +472,55 @@
     bar.setAttribute("aria-valuetext", detail ? text + "，" + detail : text);
   }
 
+  function makeCancelButton(job) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "history-cancel";
+    button.textContent = "取消";
+    button.title = `取消保存 ${job.filename}`;
+    button.hidden = Boolean(job.cancelRequested);
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      setStatus("");
+      try {
+        const result = await sendRuntimeMessage({ type: "X_CANCEL_SAVE", jobId: job.id });
+        if (!result?.ok) throw new Error(result?.error || "无法取消保存。");
+      } catch (error) {
+        setStatus(error.message, true);
+        button.disabled = false;
+      }
+    });
+    return button;
+  }
+
+  function makeSizeButton(job) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "lookup-size";
+    button.textContent = "查大小";
+    button.title = "旧记录未保存大小，点击查询原图大小";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      button.textContent = "查询中…";
+      setStatus("");
+      try {
+        const result = await sendRuntimeMessage({ type: "X_LOOKUP_PHOTO_SIZE", jobId: job.id });
+        if (!result?.ok) throw new Error(result?.error || "无法读取原图大小。");
+      } catch (error) {
+        setStatus(error.message, true);
+        button.textContent = "查大小";
+        button.disabled = false;
+      }
+    });
+    return button;
+  }
+
   function makeRetryButton(job, useCurrentDestination) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "secondary retry";
     button.textContent = useCurrentDestination ? "按当前设置重试" :
-      job.status === "uncertain" ? "确认后重试" : "重试";
+      job.status === "uncertain" ? "确认后重试" : job.status === "cancelled" ? "重新保存" : "重试";
     button.addEventListener("click", async () => {
       button.disabled = true;
       try {

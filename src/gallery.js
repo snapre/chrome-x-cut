@@ -85,9 +85,10 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes[queueKey]) return;
     const { oldValue = [], newValue = [] } = changes[queueKey];
-    const previousIds = oldValue.filter(isSaved).map((record) => record.id);
-    const currentIds = newValue.filter(isSaved).map((record) => record.id);
-    if (previousIds.length !== currentIds.length || currentIds.some((id, i) => id !== previousIds[i])) {
+    const previous = oldValue.filter(isSaved);
+    const current = newValue.filter(isSaved);
+    if (previous.length !== current.length || current.some((record, i) =>
+      record.id !== previous[i].id || record.sizeBytes !== previous[i].sizeBytes)) {
       void refresh();
     }
   });
@@ -301,7 +302,7 @@
     const destination = record.destination?.mode === "photos" ?
       record.destination.albumName || "Photos 图库" : "下载目录";
     const size = Number.isSafeInteger(record.sizeBytes) && record.sizeBytes > 0 ?
-      XPhotoSaverUrlUtils.formatBytes(record.sizeBytes) : "";
+      (record.sizeFromSource ? "原图 " : "") + XPhotoSaverUrlUtils.formatBytes(record.sizeBytes) : "";
 
     byId("previewDate").textContent = [
       platformNames[record.platform], record.kind === "video" ? "视频封面" : "",

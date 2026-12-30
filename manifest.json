@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Social Photo Saver",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Save photos and videos from X, Threads, Instagram, and Bluesky in one click.",
   "icons": {
     "16": "icons/icon-16.png",

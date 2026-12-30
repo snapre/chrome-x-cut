@@ -19,7 +19,7 @@ function event() {
   };
 }
 
-function startWorker(stored = [], mode = "photos", { archive = async () => {}, hasSaved = async () => false } = {}) {
+function startWorker(stored = [], mode = "photos", { archive = async () => {}, hasSaved = async () => false, fetch } = {}) {
   let jobs = structuredClone(stored);
   let alarm;
   const imports = [];
@@ -46,6 +46,10 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
         return id;
       },
       search: async ({ id }) => downloads.has(id) ? [downloads.get(id)] : [],
+      cancel: async (id) => {
+        Object.assign(downloads.get(id), { state: "interrupted", error: "USER_CANCELED", canResume: false });
+        changed.emit({ id, state: { current: "interrupted" } });
+      },
       resume: async (id) => {
         resumed.push(id);
         downloads.get(id).state = "in_progress";
@@ -54,6 +58,7 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
       onErased: event()
     },
     runtime: {
+      getURL: (path) => `chrome-extension://test/${path}`,
       onInstalled: event(),
       onStartup: event(),
       onMessage: event(),
@@ -89,8 +94,10 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
       sendMessage: async (tabId, message, target) => { notices.push({ tabId, message, target }); }
     }
   };
-  const api = runInNewContext([urlUtils, queue, background, "({ enqueuePhoto, retryPhoto, retryFailedPhotos })"].join("\n"), {
+  const api = runInNewContext([urlUtils, queue, background, "({ enqueuePhoto, retryPhoto, retryFailedPhotos, cancelPhoto, lookupPhotoSize })"].join("\n"), {
     chrome,
+    fetch,
+    AbortSignal,
     importScripts: () => {},
     CutGalleryStore: { archive, hasSaved },
     crypto: { randomUUID },
@@ -116,6 +123,10 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
     }),
     retry: api.retryPhoto,
     retryFailed: api.retryFailedPhotos,
+    cancel: api.cancelPhoto,
+    lookupSize: api.lookupPhotoSize,
+    message: chrome.runtime.onMessage.emit,
+    downloadApi: chrome.downloads,
     waits,
     resumed,
     interruptDownload(id, error, canResume = false) {
@@ -669,7 +680,7 @@ test("no automatic download on cancellation, permanent failures or manual resump
     await worker.enqueue(reason);
     await waitFor(() => worker.jobs()[i].downloadId === i + 1);
     worker.interruptDownload(i + 1, reason);
-    await waitFor(() => worker.jobs()[i].status === "failed");
+    await waitFor(() => worker.jobs()[i].status === (reason === "USER_CANCELED" ? "cancelled" : "failed"));
   }
   assert.equal(worker.waits.length, 0);
   await worker.enqueue("manual");
@@ -701,4 +712,176 @@ test("the native helper owns transient retries, even when the final failure is c
   assert.equal(worker.jobs()[0].sizeBytes, undefined);
   assert.equal(worker.imports.length, 1);
   assert.equal(worker.waits.length, 0);
+});
+
+test("only the popup can cancel a queued item and batch retry skips cancellations", async () => {
+  const worker = startWorker();
+  await worker.enqueue("first");
+  const { jobId } = await worker.enqueue("queued");
+  await waitFor(() => worker.imports.length === 1);
+  const message = { type: "X_CANCEL_SAVE", jobId };
+  worker.message(message, { url: pageUrl }, () => assert.fail("unexpected page response"));
+  const response = await new Promise((resolve) =>
+    worker.message(message, { url: "chrome-extension://test/src/popup.html" }, resolve));
+  assert.equal(response.ok, true);
+  assert.equal(worker.jobs()[1].status, "cancelled");
+  worker.imports[0].reply({ ok: true, imported: true, sizeBytes: 80 });
+  await waitFor(() => worker.jobs()[0].status === "success");
+  assert.equal((await worker.retryFailed()).retriedCount, 0);
+  assert.equal(worker.imports.length, 1);
+  await worker.retry(jobId);
+  await waitFor(() => worker.imports.length === 2);
+  assert.match(worker.imports[1].payload.url, /queued/);
+  worker.imports[1].reply({ ok: true, imported: true, sizeBytes: 12345 });
+  await waitFor(() => worker.jobs()[1].status === "success");
+  assert.equal(worker.jobs()[1].sizeBytes, 12345);
+});
+
+test("cancel on native retry sends one control frame and waits for confirmation before advancing", async () => {
+  const worker = startWorker();
+  await worker.savePhotos([video, { srcUrl: photoUrl("next"), pageUrl }]);
+  await waitFor(() => worker.imports.length === 1);
+  const { payload, reply } = worker.imports[0];
+  const { id } = worker.jobs()[0];
+  assert.equal(payload.allowCancel, true);
+  reply({ type: "progress", stage: "retrying", attempt: 1, unit: "segments", completed: 3, total: 8,
+    downloadedBytes: 2131, estimatedTotalBytes: 8192, cancellable: true });
+  assert.equal(worker.progress().estimatedTotalBytes, 8192);
+  assert.equal(worker.progress().cancellable, true);
+  await Promise.all([worker.cancel(id), worker.cancel(id)]);
+  assert.equal(worker.imports.length, 2);
+  assert.equal(worker.imports[1].payload.action, "cancel");
+  assert.equal(worker.jobs()[0].status, "saving");
+  assert.equal(worker.jobs()[0].cancelRequested, true);
+  reply({ ok: false, cancelled: true });
+  await waitFor(() => worker.imports.length === 3);
+  assert.equal(worker.jobs()[0].status, "cancelled");
+  assert.equal(worker.jobs()[0].cancelRequested, undefined);
+  assert.equal(worker.progress(), undefined);
+  assert.equal(worker.notices.length, 0);
+  assert.match(worker.imports[2].payload.url, /next/);
+  assert.ok((await worker.savePhotos([video])).results[0].jobId);
+});
+
+test("native cancellation respects import, completion and unknown outcomes", async () => {
+  for (const outcome of ["importing", "success", "disconnect"]) {
+    const worker = startWorker();
+    const { jobId } = await worker.enqueue(outcome);
+    await waitFor(() => worker.imports.length === 1);
+    const { reply, interrupt } = worker.imports[0];
+    reply({ type: "progress", stage: "downloading", completed: 60, total: 250, unit: "bytes", cancellable: true });
+    reply({ type: "progress", stage: "retrying", attempt: 1, cancellable: true });
+    assert.equal(worker.progress().totalBytes, 250);
+    assert.equal(worker.progress().downloadedBytes, undefined);
+    if (outcome === "importing") {
+      reply({ type: "progress", stage: "importing", sizeBytes: 250 });
+      await assert.rejects(worker.cancel(jobId), /无法取消/);
+      assert.equal(worker.imports.length, 1);
+    } else {
+      await worker.cancel(jobId);
+    }
+    if (outcome === "disconnect") interrupt();
+    else reply({ ok: true, imported: true, sizeBytes: 250 });
+    await waitFor(() => worker.jobs()[0].status !== "saving");
+    assert.equal(worker.jobs()[0].status, outcome === "disconnect" ? "uncertain" : "success");
+    assert.equal(worker.jobs()[0].cancelRequested, undefined);
+    assert.equal(worker.notices.length, outcome === "disconnect" ? 0 : 1);
+  }
+});
+
+test("cancel before Chrome returns the ID stops just that transfer and advances the queue", async () => {
+  const worker = startWorker([], "download");
+  let release;
+  const start = worker.downloadApi.download;
+  worker.downloadApi.download = async (options) => {
+    worker.downloadApi.download = start;
+    await new Promise((resolve) => { release = resolve; });
+    return start(options);
+  };
+  const { jobId } = await worker.enqueue("stop");
+  await worker.enqueue("continue");
+  await waitFor(() => release);
+  await worker.cancel(jobId);
+  release();
+  await waitFor(() => worker.downloads.size === 2);
+  assert.equal(worker.jobs()[0].status, "cancelled");
+  assert.equal(worker.downloads.get(1).error, "USER_CANCELED");
+  assert.equal(worker.downloads.get(2).state, "in_progress");
+  assert.equal(worker.notices.length, 0);
+  worker.completeDownload(2);
+  await waitFor(() => worker.notices.length === 1);
+  await assert.rejects(worker.cancel(worker.jobs()[1].id), /已结束/);
+});
+
+test("cancel interrupts Chrome retry backoff without launching another attempt", async () => {
+  for (const canResume of [true, false]) {
+    const worker = startWorker([], "download");
+    const { jobId } = await worker.enqueue("backoff");
+    await waitFor(() => worker.jobs()[0].downloadId === 1);
+    worker.interruptDownload(1, "NETWORK_FAILED", canResume);
+    await waitFor(() => worker.waits.length === 1);
+    await worker.cancel(jobId);
+    await waitFor(() => worker.jobs()[0].status === "cancelled");
+    worker.waits[0].fn();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(worker.downloads.size, 1);
+    assert.equal(worker.resumed.length, 0);
+    assert.equal(worker.jobs()[0].retryAt, undefined);
+    assert.equal(worker.notices.length, 0);
+  }
+});
+
+test("a Chrome file completed during cancellation wins, including its real image size", async () => {
+  const worker = startWorker([], "download");
+  const { jobId } = await worker.enqueue("race");
+  await waitFor(() => worker.jobs()[0].downloadId === 1);
+  worker.downloadApi.cancel = async (id) => {
+    worker.downloads.get(id).fileSize = 8401;
+    worker.completeDownload(id);
+  };
+  await worker.cancel(jobId);
+  await waitFor(() => worker.jobs()[0].status === "success");
+  assert.equal(worker.jobs()[0].sizeBytes, 8401);
+  assert.equal(worker.notices.length, 1);
+});
+
+test("legacy size lookup checks the saved download then the original, never the thumbnail or video cover", async () => {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url: url.href, init });
+    return new Response(null, { headers: { "content-type": "image/jpeg", "content-length": "8192" } });
+  };
+  const photo = { status: "success", thumbnail: photoUrl("legacy"), pageUrl, updatedAt: 42 };
+  const worker = startWorker([
+    { ...photo, id: "source" }, { ...photo, id: "local", downloadId: 1 },
+    { ...photo, id: "video", kind: "video" }
+  ], "photos", { fetch });
+  worker.downloads.set(1, { state: "complete", url: photoUrl("legacy").replace("small", "orig"), fileSize: 1234 });
+  assert.equal((await worker.lookupSize("local")).sizeBytes, 1234);
+  await assert.rejects(worker.lookupSize("video"), /无法查询/);
+  assert.equal(calls.length, 0);
+  assert.equal((await worker.lookupSize("source")).sizeBytes, 8192);
+  assert.equal((await worker.lookupSize("source")).sizeBytes, 8192);
+  assert.equal(calls.length, 1);
+  const [{ url, init }] = calls;
+  assert.equal(url, photoUrl("legacy").replace("small", "orig"));
+  assert.equal(init.method, "HEAD");
+  assert.equal(init.credentials, "omit");
+  assert.equal(init.redirect, "error");
+  assert.equal(worker.jobs()[0].sizeFromSource, true);
+  assert.equal(worker.jobs()[0].updatedAt, 42);
+  assert.equal(worker.jobs()[1].sizeFromSource, undefined);
+});
+
+test("missing, expired or non-image HEAD responses never fill a legacy size", async () => {
+  for (const response of [
+    new Response(null, { status: 403 }),
+    new Response(null, { headers: { "content-type": "image/jpeg" } }),
+    new Response(null, { headers: { "content-type": "text/html", "content-length": "200" } })
+  ]) {
+    const worker = startWorker([{ id: "old", status: "success", thumbnail: photoUrl("legacy") }],
+      "photos", { fetch: async () => response });
+    await assert.rejects(worker.lookupSize("old"), /无法查询/);
+    assert.equal(worker.jobs()[0].sizeBytes, undefined);
+  }
 });

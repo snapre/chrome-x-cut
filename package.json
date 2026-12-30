@@ -1,6 +1,6 @@
 {
   "name": "chrome-x-cut",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "private": true,
   "description": "Save photos and videos from X, Threads, Instagram, and Bluesky in one click.",
   "scripts": {
