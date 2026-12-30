@@ -6,6 +6,7 @@ import { runInNewContext } from "node:vm";
 
 const urlUtils = readFileSync(new URL("../src/url-utils.js", import.meta.url), "utf8");
 const queue = readFileSync(new URL("../src/save-queue.js", import.meta.url), "utf8");
+const background = readFileSync(new URL("../src/background.js", import.meta.url), "utf8");
 const pageUrl = "https://x.com/example/status/123";
 const origin = { tabId: 8, documentId: "test-document", documentUrl: pageUrl };
 const photoUrl = (id) => `https://pbs.twimg.com/media/${id}?format=jpg&name=small`;
@@ -28,6 +29,7 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
   const options = { mode, subdirectory: "X Images", albumId: "first", albumName: "First" };
   const chrome = {
     action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    contextMenus: { onClicked: event() },
     alarms: {
       get: async () => alarm,
       create: async (name) => { alarm = { name }; },
@@ -47,6 +49,7 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
     runtime: {
       onInstalled: event(),
       onStartup: event(),
+      onMessage: event(),
       connectNative: () => {
         const port = {
           onMessage: event(),
@@ -60,6 +63,12 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
       }
     },
     storage: {
+      sync: {
+        get: async (_keys, callback) => {
+          if (callback) return callback({ optionsSchemaVersion: 5 });
+          return { ...options };
+        }
+      },
       local: {
         get: async () => ({ cutJobs: structuredClone(jobs) }),
         set: async ({ cutJobs }) => { jobs = structuredClone(cutJobs); }
@@ -69,13 +78,11 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
       sendMessage: async (tabId, message, target) => { notices.push({ tabId, message, target }); }
     }
   };
-  const api = runInNewContext(urlUtils + "\n" + queue + "\n({ enqueuePhoto, retryPhoto, retryFailedPhotos })", {
+  const api = runInNewContext([urlUtils, queue, background, "({ enqueuePhoto, retryPhoto, retryFailedPhotos })"].join("\n"), {
     chrome,
+    importScripts: () => {},
     CutGalleryStore: { archive, hasSaved },
     crypto: { randomUUID },
-    DEFAULT_OPTIONS: options,
-    HOST_NAME: "test",
-    getOptions: async () => ({ ...options }),
     URL,
     console,
     setTimeout: (...args) => setTimeout(...args).unref(),
@@ -83,8 +90,13 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
   });
   return {
     jobs: () => jobs,
+    storage: chrome.storage,
     enqueue: (id) => api.enqueuePhoto(photoUrl(id), pageUrl, origin),
     enqueuePhoto: api.enqueuePhoto,
+    savePhotos: (photos, libraryOnly = false) => new Promise((resolve) => {
+      const sender = { tab: { id: origin.tabId }, documentId: origin.documentId, url: origin.documentUrl };
+      chrome.runtime.onMessage.emit({ type: "X_SAVE_PHOTOS", photos, libraryOnly }, sender, resolve);
+    }),
     retry: api.retryPhoto,
     retryFailed: api.retryFailedPhotos,
     completeDownload(id) {
@@ -105,6 +117,78 @@ async function waitFor(condition) {
   }
   assert.fail("Timed out waiting for the queue");
 }
+
+test("Cut All snapshots the destination once and commits a whole post in order before processing", async () => {
+  const worker = startWorker([], "download");
+  let reads = 0;
+  worker.storage.sync.get = async () => ({ mode: "download", subdirectory: `Batch-${++reads}` });
+  const writes = [];
+  const set = worker.storage.local.set;
+  worker.storage.local.set = async (value) => {
+    writes.push(value.cutJobs.map((job) => job.status));
+    await set(value);
+  };
+  const photos = [1, 2, 3].map((n) => ({ srcUrl: photoUrl(n), pageUrl: pageUrl + "/photo/" + n }));
+  const [batch, single] = await Promise.all([worker.savePhotos(photos), worker.enqueue(2)]);
+  assert.equal(batch.ok, true);
+  assert.equal(single.message, "已在队列中");
+  assert.equal(reads, 1);
+  assert.deepEqual(writes[0], ["queued", "queued", "queued"]);
+  assert.deepEqual(worker.jobs().map((job) => job.id), Array.from(batch.results, (item) => item.jobId));
+  assert.deepEqual(worker.jobs().map((job) => job.pageUrl), photos.map((item) => item.pageUrl));
+  for (const n of [1, 2, 3]) {
+    await waitFor(() => worker.downloads.size === n);
+    const { config } = worker.downloads.get(n);
+    assert.equal(config.filename, `Batch-1/x-123-${n}.jpg`);
+    assert.equal(config.url, photoUrl(n).replace("small", "orig"));
+    worker.completeDownload(n);
+  }
+  await waitFor(() => worker.notices.length === 3);
+  assert.ok(worker.notices.every(({ target }) => target.documentId === origin.documentId));
+  assert.equal(writes.filter((states) => states.every((status) => status === "queued")).length, 1);
+});
+
+test("library batches skip saved, pending, uncertain and invalid items individually and keep other photos", async () => {
+  const worker = startWorker([
+    { id: "check", status: "uncertain", url: photoUrl("check") },
+    { id: "again", status: "failed", url: photoUrl("again") }
+  ], "download", { hasSaved: async (key) => key === "x:archive" });
+  const photos = ["archive", "again", "check", "again"].map((id) => ({ srcUrl: photoUrl(id), pageUrl }));
+  photos.push(
+    { srcUrl: "https://example.com/invalid.jpg", pageUrl },
+    { srcUrl: "https://cdn.bsky.app/img/feed_thumbnail/plain/did:web:example.com/bafkrei", pageUrl: "https://bsky.app/profile/example.com/post/321" },
+    { srcUrl: "https://scontent.fbcdn.net/a.jpg?sig=1", pageUrl: "https://www.threads.com/@test/post/456" },
+    { srcUrl: "https://scontent.cdninstagram.com/b.jpg?sig=2", pageUrl: "https://www.instagram.com/p/789/" }
+  );
+  const { ok, results } = await worker.savePhotos(photos, true);
+  assert.equal(ok, true);
+  assert.equal(results[0].message, "已保存过");
+  assert.ok(results[1].jobId);
+  assert.match(results[2].error, /保存结果待确认/);
+  assert.equal(results[3].message, "已在队列中");
+  assert.equal(results[4].ok, false);
+  const added = worker.jobs().slice(2);
+  assert.deepEqual(added.map((job) => job.platform), ["x", "bsky", "threads", "instagram"]);
+  assert.ok(added.every(({ destination }) => destination.mode === "photos" && !destination.albumId && !destination.albumName));
+  assert.equal(added[1].url, photos[5].srcUrl.replace("thumbnail", "fullsize") + "@jpeg");
+  assert.equal(added[2].url, photos[6].srcUrl);
+  assert.equal(added[3].url, photos[7].srcUrl);
+  assert.equal(worker.options.mode, "download");
+  await waitFor(() => worker.imports.length === 1);
+  assert.equal(worker.imports[0].payload.albumId, "");
+});
+
+test("an empty batch or failed queue write never acknowledges individual jobs", async () => {
+  const worker = startWorker();
+  assert.equal((await worker.savePhotos([])).ok, false);
+  worker.storage.local.set = async () => { throw new Error("Storage full"); };
+  const result = await worker.savePhotos([1, 2].map((n) => ({ srcUrl: photoUrl(n), pageUrl })));
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "Storage full");
+  assert.equal(result.results, undefined);
+  assert.equal(worker.jobs().length, 0);
+  assert.equal(worker.imports.length, 0);
+});
 
 test("library button bypasses the selected album for one job and shares Cut deduplication", async () => {
   const worker = startWorker();

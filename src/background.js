@@ -68,16 +68,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "X_LIST_PHOTOS_ALBUMS":
       request = listPhotosAlbums();
       break;
-    case "X_SAVE_PHOTO": {
+    case "X_SAVE_PHOTO":
+    case "X_SAVE_PHOTOS": {
       const origin = sender.tab ? {
         tabId: sender.tab.id,
         documentId: sender.documentId,
         frameId: sender.frameId,
         documentUrl: sender.url
       } : null;
-      request = enqueuePhoto(message.srcUrl, message.pageUrl || sender.url, origin, {
-        libraryOnly: message.libraryOnly === true
-      });
+      const options = { libraryOnly: message.libraryOnly === true };
+      request = message.type === "X_SAVE_PHOTOS" ?
+        enqueuePhotos(message.photos, origin, options) :
+        enqueuePhoto(message.srcUrl, message.pageUrl || sender.url, origin, options);
       break;
     }
     case "X_RETRY_PHOTO":

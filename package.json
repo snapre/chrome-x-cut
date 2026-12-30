@@ -1,9 +1,9 @@
 {
   "name": "chrome-x-cut",
-  "version": "0.6.6",
+  "version": "0.7.4",
   "private": true,
   "description": "Chrome extension for saving X, Threads, Instagram, and Bluesky photos in one click.",
   "scripts": {
-    "test": "node tests/url-utils.test.mjs && node --test tests/save-queue.test.mjs && node --check src/url-utils.js && node --check src/background.js && node --check src/save-queue.js && node --check src/shutter-sound.js && node --check src/content.js && node --check src/popup.js && node --check src/gallery-store.js && node --check src/gallery.js && python3 -m unittest discover -s tests -p '*_test.py' && python3 -m py_compile native-host/x_photo_saver_host.py"
+    "test": "node --test tests/*.test.mjs && for file in src/*.js; do node --check \"$file\" || exit 1; done && python3 -m unittest discover -s tests -p '*_test.py' && python3 -m py_compile native-host/x_photo_saver_host.py"
   }
 }

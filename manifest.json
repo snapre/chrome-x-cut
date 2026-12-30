@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Social Photo Saver",
-  "version": "0.6.6",
+  "version": "0.7.4",
   "description": "Save photos from X, Threads, Instagram, and Bluesky in one click.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -50,6 +50,9 @@
       ],
       "js": [
         "src/url-utils.js",
+        "src/x-photos.js",
+        "src/bsky-photos.js",
+        "src/meta-photos.js",
         "src/shutter-sound.js",
         "src/content.js"
       ],

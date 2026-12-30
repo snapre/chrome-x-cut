@@ -107,8 +107,53 @@ function safeSourcePage(pageUrl) {
   return url.protocol === "https:" ? url.origin + url.pathname : "";
 }
 
-async function enqueuePhoto(srcUrl, sourcePage, origin, saveOptions) {
-  const pageUrl = safeSourcePage(sourcePage);
+async function enqueuePhoto(srcUrl, pageUrl, origin, saveOptions) {
+  const { results } = await enqueuePhotos([{ srcUrl, pageUrl }], origin, saveOptions);
+  const [result] = results;
+  if (!result.ok) throw new Error(result.error);
+  return result;
+}
+
+async function enqueuePhotos(photos, origin, saveOptions) {
+  if (!Array.isArray(photos) || !photos.length) throw new Error("没有找到要保存的图片。");
+
+  const result = await withQueue(async (jobs) => {
+    const results = [];
+    let destination;
+    for (const photo of photos) {
+      let job;
+      try {
+        job = createPhotoJob(photo, origin);
+        const mediaKey = getJobMediaKey(job);
+        if (!mediaKey) throw new Error("无法识别这张图片的资源地址。");
+        const duplicate = await findDuplicate(jobs, mediaKey);
+        if (duplicate === "uncertain") throw new Error(DUPLICATE_MESSAGES[duplicate]);
+        if (duplicate) {
+          results.push({ ok: true, duplicate: true, message: DUPLICATE_MESSAGES[duplicate] });
+          continue;
+        }
+      } catch (error) {
+        results.push({ ok: false, error: error.message });
+        continue;
+      }
+
+      destination ??= await getDestination(saveOptions);
+      job.destination = destination;
+      jobs.push(job);
+      results.push({ ok: true, jobId: job.id });
+    }
+    if (destination) {
+      await ensureQueueAlarm();
+      await writeQueue(jobs);
+    }
+    return { ok: true, results };
+  });
+  wakeQueue();
+  return result;
+}
+
+function createPhotoJob({ srcUrl, pageUrl: sourcePage }, origin) {
+  const pageUrl = safeSourcePage(sourcePage || origin?.documentUrl);
   const image = XPhotoSaverUrlUtils.normalizeMediaImageUrl(srcUrl, pageUrl);
   const thumbnail = new URL(image.url);
   if (image.platform === "x") {
@@ -117,43 +162,25 @@ async function enqueuePhoto(srcUrl, sourcePage, origin, saveOptions) {
     thumbnail.pathname = thumbnail.pathname.replace("/img/feed_fullsize/", "/img/feed_thumbnail/");
   }
 
-  const mediaKey = XPhotoSaverUrlUtils.getMediaKey(image.url);
-  if (!mediaKey) throw new Error("无法识别这张图片的资源地址。");
-
-  const result = await withQueue(async (jobs) => {
-    const duplicate = await findDuplicate(jobs, mediaKey);
-    if (duplicate === "uncertain") throw new Error(DUPLICATE_MESSAGES[duplicate]);
-    if (duplicate) {
-      return { ok: true, duplicate: true, message: DUPLICATE_MESSAGES[duplicate] };
-    }
-
-    const destination = await getDestination(saveOptions);
-    const now = Date.now();
-    const job = {
-      id: crypto.randomUUID(),
+  const now = Date.now();
+  return {
+    id: crypto.randomUUID(),
+    platform: image.platform,
+    url: image.url,
+    thumbnail: thumbnail.href,
+    pageUrl,
+    filename: XPhotoSaverUrlUtils.makeImageFilename({
       platform: image.platform,
-      url: image.url,
-      thumbnail: thumbnail.href,
-      pageUrl,
-      filename: XPhotoSaverUrlUtils.makeImageFilename({
-        platform: image.platform,
-        statusId: XPhotoSaverUrlUtils.getPostIdFromPageUrl(pageUrl),
-        mediaId: image.mediaId,
-        extension: image.extension
-      }),
-      destination,
-      origin,
-      status: "queued",
-      retries: 0,
-      createdAt: now,
-      updatedAt: now
-    };
-    await ensureQueueAlarm();
-    await writeQueue([...jobs, job]);
-    return { ok: true, jobId: job.id };
-  });
-  wakeQueue();
-  return result;
+      statusId: XPhotoSaverUrlUtils.getPostIdFromPageUrl(pageUrl),
+      mediaId: image.mediaId,
+      extension: image.extension
+    }),
+    origin,
+    status: "queued",
+    retries: 0,
+    createdAt: now,
+    updatedAt: now
+  };
 }
 
 async function retryPhoto(jobId, useCurrentDestination) {
