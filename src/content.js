@@ -9,9 +9,13 @@
   const PLATFORM = XPhotoSaverUrlUtils.getPlatformFromPageUrl(location.href);
   const IS_BSKY = location.hostname === "bsky.app";
   const photoGroups = IS_BSKY ? CutBskyPhotos : PLATFORM === "x" ? CutXPhotos : CutMetaPhotos;
-  const MEDIA_SELECTOR = IS_BSKY ?
+  const VIDEO_SELECTOR = PLATFORM === "x" ?
+    'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], img[src*="_video_thumb/"], [style*="_video_thumb/"]' :
+    IS_BSKY ? 'video, [style*="video.bsky.app/watch/"], img[src*="video.bsky.app/watch/"]' : 'video';
+  const PHOTO_SELECTOR = IS_BSKY ?
     'img[src*="cdn.bsky.app/img/feed_"], [style*="cdn.bsky.app/img/feed_"]' :
     'img, source, [src], [srcset], [style*="pbs.twimg.com/media/"], [style*="cdninstagram.com"], [style*="fbcdn.net"]';
+  const MEDIA_SELECTOR = VIDEO_SELECTOR + ", " + PHOTO_SELECTOR;
   const MEDIA_HIT_CONTAINER_SELECTOR = 'picture, figure, article, a[href*="/photo/"], a[href*="/post/"], a[href*="/p/"], a[href*="/reel/"], [data-testid="tweetPhoto"], [data-testid="swipe-to-dismiss"]';
   const MIN_IMAGE_AREA = IS_BSKY ? 100 * 100 : 180 * 180;
   const BUTTON_MARGIN = 10;
@@ -31,14 +35,18 @@
   const collecting = new WeakSet();
   let successTimer = 0;
   let successCount = 0;
+  let successHasVideo = false;
+  let contextVideo;
 
-  const observer = new MutationObserver(() => {
+  function scheduleMediaRefresh() {
     scheduleRefresh();
     if (!postTimer) postTimer = window.setTimeout(refreshPostControls, 120);
-  });
+  }
+  if (typeof CutVideos !== "undefined") CutVideos.onUpdate(scheduleMediaRefresh);
+  const observer = new MutationObserver(scheduleMediaRefresh);
   observer.observe(document.documentElement, {
     childList: true, subtree: true, attributes: true,
-    attributeFilter: ["src", "srcset", "href", "data-testid"]
+    attributeFilter: ["src", "srcset", "poster", "href", "data-testid"]
   });
   refreshPostControls();
   window.addEventListener("popstate", scheduleRefresh, { passive: true });
@@ -48,12 +56,26 @@
   document.addEventListener("pointerover", handlePointerMove, true);
   document.addEventListener("pointerout", handlePointerOut, true);
   document.addEventListener("keydown", handleKeydown, true);
+  document.addEventListener("loadedmetadata", scheduleMediaRefresh, true);
+  document.addEventListener("contextmenu", (event) => {
+    contextVideo = getCandidateAtPoint(event.clientX, event.clientY);
+    if (contextVideo?.kind !== "video") contextVideo = null;
+  }, true);
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message) {
       return undefined;
     }
 
+    if (message.type === "X_SAVE_CONTEXT_VIDEO") {
+      if (!contextVideo && message.onlyIfVideo) {
+        sendResponse(false);
+        return false;
+      }
+      saveCandidate(contextVideo, CutShutterSound.prepare()).then(() => sendResponse(true));
+      contextVideo = null;
+      return true;
+    }
     if (message.type === "X_GET_AND_SAVE") {
       saveCurrentPhoto().then(sendResponse);
       return true;
@@ -68,7 +90,7 @@
       return undefined;
     }
     if (message.type === "X_SAVE_RESULT" && message.result?.ok && !document.hidden) {
-      showSaveSuccess();
+      showSaveSuccess(message.result.kind);
     }
     if (message.type === "X_QUEUE_RESULT") {
       const candidate = activeCandidate?.src === message.srcUrl ? activeCandidate : null;
@@ -136,13 +158,13 @@
     controls.className = "x-photo-saver-controls";
     if (postRoot) controls.classList.add("x-photo-saver-post-controls", "is-visible");
     controls.setAttribute("role", "group");
-    controls.setAttribute("aria-label", all ? "保存本帖全部图片" : "保存图片");
+    controls.setAttribute("aria-label", all ? "保存本帖全部图片和视频" : "保存图片或视频");
 
     const cut = document.createElement("button");
     if (!postRoot) cut.id = all ? "x-photo-saver-all-button" : "x-photo-saver-button";
     cut.className = "x-photo-saver-button";
     cut.type = "button";
-    cut.title = all ? "按当前设置保存本帖全部图片" : "按当前设置保存原图";
+    cut.title = all ? "按当前设置保存本帖全部图片和视频" : "按当前设置保存图片或视频";
     cut.innerHTML = '<span class="x-photo-saver-icon" aria-hidden="true">↓</span>' + (all ? "Cut All" : "Cut");
     if (all) {
       const count = document.createElement("span");
@@ -154,7 +176,7 @@
     if (!postRoot) photos.id = all ? "x-photo-saver-all-library" : "x-photo-saver-library";
     photos.className = "x-photo-saver-library";
     photos.type = "button";
-    photos.title = all ? "保存本帖全部图片到「照片」图库，不加入相册" : "保存到「照片」图库，不加入相册";
+    photos.title = all ? "保存本帖全部图片和视频到「照片」图库，不加入相册" : "保存到「照片」图库，不加入相册";
     photos.setAttribute("aria-label", photos.title);
     photos.appendChild(createPhotosIcon());
 
@@ -341,7 +363,12 @@
     const same = isSameCandidate(activeCandidate, candidate);
     if (same && !refresh) return;
     const controls = document.getElementById(CONTROLS_ID) || createControls();
-    if (!same) setCutFeedback(controls);
+    if (!same) {
+      setCutFeedback(controls);
+      const media = candidate.kind === "video" ? "视频" : "原图";
+      controls.setAttribute("aria-label", "保存" + media);
+      controls.querySelector(".x-photo-saver-button").title = "按当前设置保存" + media;
+    }
     const group = getPhotoGroup(candidate);
     if (reservedRow && !sameGroup(activeGroup, group)) {
       releaseRow();
@@ -406,14 +433,22 @@
   async function saveCandidate(candidate, preparedAudio, libraryOnly = false) {
     let result;
     try {
-      if (!candidate) {
-        throw new Error("没有找到当前图片。");
+      if (!candidate) throw new Error("没有找到当前图片或视频。");
+      let video;
+      if (candidate.kind === "video") {
+        video = candidate.element.isConnected && photoGroups.getVideo(candidate.element);
+        if (!video?.srcUrl) throw new Error("视频地址尚未就绪，请打开原帖播放后再试。");
+        const key = XPhotoSaverUrlUtils.getMediaKey;
+        if (candidate.src && key(video.srcUrl, video.mediaId) !== key(candidate.src, candidate.mediaId)) {
+          throw new Error("视频已切换，请重新选择。");
+        }
       }
       result = await sendMessage({
         type: "X_SAVE_PHOTO",
         libraryOnly,
-        srcUrl: candidate.src,
-        pageUrl: getCandidatePageUrl(candidate)
+        ...(video ? { kind: "video", poster: video.poster, mediaId: video.mediaId, audioUrl: video.audioUrl } : {}),
+        srcUrl: video?.srcUrl || candidate.src,
+        pageUrl: video?.pageUrl || getCandidatePageUrl(candidate)
       });
     } catch (error) {
       result = { ok: false, error: error.message };
@@ -439,21 +474,22 @@
     try {
       const current = header ? photoGroups.getPostGroups(extractMediaUrls)
         .find((item) => item.group.root === group.root)?.group : getPhotoGroup(activeCandidate);
-      if (!sameGroup(current, group)) throw new Error("帖子已变化，请重新选择图片。");
+      if (!sameGroup(current, group)) throw new Error("帖子已变化，请重新选择。");
       const photos = photoGroups.collect ? await photoGroups.collect(current) : current.photos;
-      if (photos.length < 2) throw new Error("未找到完整图组，请打开原帖后重试。");
+      if (photos.length < 2) throw new Error("未找到完整的图片和视频，请打开原帖后重试。");
       const response = await sendMessage({ type: "X_SAVE_PHOTOS", libraryOnly, photos });
       if (!response?.ok) throw new Error(response?.error || "未能加入队列。");
+      const unit = photos.some((item) => item.kind === "video") ? "项" : "张";
       const { results } = response;
       const added = results.filter((item) => item.ok && !item.duplicate).length;
       const errors = results.filter((item) => !item.ok);
       const skipped = results.length - added - errors.length;
       if (added) CutShutterSound.play(preparedAudio).catch(() => {});
       if (errors.length) {
-        showToast(`已入队 ${added} 张，跳过 ${skipped} 张，${errors.length} 张未入队。${errors[0].error}`, true);
+        showToast(`已入队 ${added} ${unit}，跳过 ${skipped} ${unit}，${errors.length} ${unit}未入队。${errors[0].error}`, true);
       }
       if (added || skipped) {
-        let label = added ? `${added} 张已入队` : "已全部跳过";
+        let label = added ? `${added} ${unit}已入队` : "已全部跳过";
         if (added && skipped) label = `入队 ${added} · 跳过 ${skipped}`;
         if (!added && results.every((item) => item.message === results[0].message)) label = results[0].message;
         if (stillCurrent()) showFeedback(controls, label);
@@ -476,10 +512,10 @@
       const dialogPhoto = candidates.find(({ element, rect }) =>
         element.closest('[role="dialog"]') && containsPoint(rect, window.innerWidth / 2, window.innerHeight / 2));
       if (dialogPhoto) return dialogPhoto;
-      const hovered = candidates.find((item) => isSameCandidate(activeCandidate, item));
-      if (hovered) return hovered;
     }
-    candidates.sort((a, b) => b.area - a.area);
+    const hovered = candidates.find((item) => isSameCandidate(activeCandidate, item));
+    if (hovered) return hovered;
+    candidates.sort((a, b) => b.area - a.area || Number(b.kind === "video") - Number(a.kind === "video"));
     return candidates[0] || null;
   }
 
@@ -489,12 +525,12 @@
       return null;
     }
 
-    const candidates = collectMediaCandidates().filter((candidate) => {
-      return containsPoint(candidate.rect, x, y) &&
-        isCandidateForHitTarget(candidate, hitTarget) && isUsableCandidate(candidate, true);
-    });
+    const candidates = collectMediaCandidates({ x, y }).filter((candidate) =>
+      isCandidateForHitTarget(candidate, hitTarget) && isUsableCandidate(candidate, true));
 
-    candidates.sort((a, b) => a.area - b.area);
+    // A paused player may mount a nearly identical image on top of the video.
+    candidates.sort((a, b) => Number(b.kind === "video") - Number(a.kind === "video") ||
+      Number(Boolean(b.src)) - Number(Boolean(a.src)) || a.area - b.area);
     return candidates[0] || null;
   }
 
@@ -526,6 +562,15 @@
       return true;
     }
 
+    // Reels sometimes use a separate gesture layer above a blob player.
+    if (candidate.kind === "video") {
+      for (let node = mediaElement.parentElement; node && node !== document.body; node = node.parentElement) {
+        const box = node.getBoundingClientRect();
+        if (box.width > candidate.rect.width + 32 || box.height > candidate.rect.height + 64) break;
+        if (node.contains(hitTarget)) return true;
+      }
+    }
+
     // Instagram puts a transparent sibling over the photo to handle gestures.
     if (PLATFORM === "instagram" && mediaElement.closest('[role="button"]')?.contains(hitTarget)) return true;
 
@@ -544,8 +589,7 @@
       rect.top < window.innerHeight && rect.left < window.innerWidth;
 
     return {
-      element: candidate.element,
-      src: candidate.src,
+      ...candidate,
       rect,
       area,
       visible
@@ -554,6 +598,7 @@
 
   function isUsableCandidate(candidate, hovering = false) {
     if (!candidate.visible || candidate.area < 64 * 64) return false;
+    if (candidate.kind === "video") return candidate.area >= 100 * 100 || hovering;
     // Small tiles in a multi-photo grid are still valid hover targets.
     if (candidate.area < MIN_IMAGE_AREA && (!hovering || !getPhotoGroup(candidate))) {
       return false;
@@ -570,26 +615,26 @@
     }
   }
 
-  function collectMediaCandidates() {
-    const elements = Array.from(document.querySelectorAll(MEDIA_SELECTOR));
+  function collectMediaCandidates(point) {
     const candidates = [];
-
-    for (const element of elements) {
-      const urls = extractMediaUrls(element);
-      if (!urls.length) {
-        continue;
-      }
-
+    const meta = PLATFORM === "instagram" || PLATFORM === "threads";
+    for (const element of document.querySelectorAll(MEDIA_SELECTOR)) {
+      if (element.tagName === "SOURCE" && element.closest("video")) continue;
       const rect = getUsefulRect(element);
       const area = rect.width * rect.height;
-      const visible = rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 &&
-        rect.top < window.innerHeight && rect.left < window.innerWidth;
-
-      for (const src of urls) {
-        candidates.push({ element, src, rect, area, visible });
+      if (area < 64 * 64 || rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight ||
+          rect.left >= window.innerWidth || (point && !containsPoint(rect, point.x, point.y))) continue;
+      const info = { element, rect, area, visible: true };
+      const player = element.matches(VIDEO_SELECTOR);
+      if (player || (meta && element.tagName === "IMG")) {
+        const video = photoGroups.getVideo(element);
+        if (video || player) {
+          candidates.push({ ...info, kind: "video", src: video?.srcUrl || "", mediaId: video?.mediaId });
+          continue;
+        }
       }
+      for (const src of extractMediaUrls(element)) candidates.push({ ...info, src });
     }
-
     return candidates;
   }
 
@@ -747,7 +792,7 @@
     return document.body || document.documentElement;
   }
 
-  function showSaveSuccess() {
+  function showSaveSuccess(kind) {
     let toast = document.getElementById(SUCCESS_ID);
     if (!toast) {
       toast = document.createElement("div");
@@ -757,10 +802,12 @@
       toast.setAttribute("aria-atomic", "true");
       getOverlayRoot().appendChild(toast);
       successCount = 0;
+      successHasVideo = false;
     }
 
     successCount += 1;
-    toast.textContent = successCount === 1 ? "已保存" : `已保存 ${successCount} 张`;
+    successHasVideo ||= kind === "video";
+    toast.textContent = successCount === 1 ? "已保存" : `已保存 ${successCount} ${successHasVideo ? "项" : "张"}`;
     window.clearTimeout(successTimer);
     successTimer = window.setTimeout(() => toast.remove(), SUCCESS_MS);
   }

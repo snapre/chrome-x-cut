@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Social Photo Saver",
-  "version": "0.7.4",
-  "description": "Save photos from X, Threads, Instagram, and Bluesky in one click.",
+  "version": "0.8.2",
+  "description": "Save photos and videos from X, Threads, Instagram, and Bluesky in one click.",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -50,9 +50,44 @@
       ],
       "js": [
         "src/url-utils.js",
+        "src/meta-video.js",
+        "src/meta-photos.js",
+        "src/video-records.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://threads.com/*",
+        "https://*.threads.com/*",
+        "https://threads.net/*",
+        "https://*.threads.net/*",
+        "https://instagram.com/*",
+        "https://*.instagram.com/*"
+      ],
+      "js": [
+        "src/page-video.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://bsky.app/*",
+        "https://threads.com/*",
+        "https://*.threads.com/*",
+        "https://threads.net/*",
+        "https://*.threads.net/*",
+        "https://instagram.com/*",
+        "https://*.instagram.com/*"
+      ],
+      "js": [
         "src/x-photos.js",
         "src/bsky-photos.js",
-        "src/meta-photos.js",
         "src/shutter-sound.js",
         "src/content.js"
       ],
@@ -67,7 +102,7 @@
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png"
     },
-    "default_title": "Save social photo",
+    "default_title": "Save social photo or video",
     "default_popup": "src/popup.html"
   }
 }

@@ -170,10 +170,10 @@
     const date = dateFilter.value;
     matching = records.filter((record) => (!source || record.platform === source) && record.day.startsWith(date));
     const filtered = Boolean(source || date);
-    byId("result").textContent = filtered ? `${matching.length} / ${records.length} 张图片` : `${records.length} 张图片`;
+    byId("result").textContent = filtered ? `${matching.length} / ${records.length} 项` : `${records.length} 项`;
     byId("empty").hidden = matching.length > 0;
-    byId("emptyTitle").textContent = filtered ? "没有符合条件的图片" : "图库还是空的";
-    byId("emptyText").textContent = filtered ? "试试其他日期或来源。" : "用 Cut 保存的图片会显示在这里。";
+    byId("emptyTitle").textContent = filtered ? "没有符合条件的记录" : "图库还是空的";
+    byId("emptyText").textContent = filtered ? "试试其他日期或来源。" : "用 Cut 保存的图片和视频会显示在这里。";
     byId("reset").hidden = !filtered;
     more.hidden = matching.length <= limit;
 
@@ -191,7 +191,7 @@
         const section = element("section", "day");
         const header = element("header", "day-header");
         const headingFormat = day.slice(0, 4) === currentYear ? dayFormat : yearDayFormat;
-        const subtitle = `${weekdayFormat.format(record.savedAt)} · ${counts.get(day)} 张`;
+        const subtitle = `${weekdayFormat.format(record.savedAt)} · ${counts.get(day)} 项`;
         header.append(element("h2", "", headingFormat.format(record.savedAt)), element("p", "", subtitle));
         tiles = element("div", "tiles");
         section.append(header, tiles);
@@ -215,7 +215,7 @@
     const button = element("button");
     button.type = "button";
     button.dataset.id = record.id;
-    button.setAttribute("aria-label", `预览图片 ${record.filename}`);
+    button.setAttribute("aria-label", `预览${record.kind === "video" ? "视频封面" : "图片"} ${record.filename}`);
     button.addEventListener("click", () => {
       activePhotoId = record.id;
       if (updatePreview()) dialog.showModal();
@@ -225,6 +225,7 @@
     meta.append(element("span", "", platformNames[record.platform] || "未知来源"),
       element("span", "", timeFormat.format(record.savedAt)));
     button.append(createPhoto(record, true), meta);
+    if (record.kind === "video") button.append(element("span", "video-label", "▶  视频"));
     card.append(button);
     return card;
   }
@@ -233,7 +234,7 @@
     const wrap = element("span", "photo");
     const showUnavailable = () => {
       wrap.classList.add("empty-photo");
-      wrap.replaceChildren(element("span", "photo-message", "预览暂不可用"));
+      wrap.replaceChildren(element("span", "photo-message", record.kind === "video" ? "暂无视频封面" : "预览暂不可用"));
     };
     if (!record.thumbnail) {
       showUnavailable();
@@ -258,7 +259,7 @@
       return wrap;
     }
     let fallback;
-    if (!thumbnail && record.platform === "x" && url.searchParams.get("name") !== "large") {
+    if (!thumbnail && record.kind !== "video" && record.platform === "x" && url.searchParams.get("name") !== "large") {
       fallback = url.href;
       url.searchParams.set("name", "large");
     } else if (!thumbnail && record.platform === "bsky") {
@@ -299,9 +300,12 @@
     const record = matching[index];
     const destination = record.destination?.mode === "photos" ?
       record.destination.albumName || "Photos 图库" : "下载目录";
+    const size = Number.isSafeInteger(record.sizeBytes) && record.sizeBytes > 0 ?
+      XPhotoSaverUrlUtils.formatBytes(record.sizeBytes) : "";
 
     byId("previewDate").textContent = [
-      platformNames[record.platform], dateFormat.format(record.savedAt), timeFormat.format(record.savedAt), destination
+      platformNames[record.platform], record.kind === "video" ? "视频封面" : "",
+      dateFormat.format(record.savedAt), timeFormat.format(record.savedAt), size, destination
     ].filter(Boolean).join(" · ");
     if (renderedPhotoId !== record.id) {
       previewMedia.replaceChildren(createPhoto(record, false));

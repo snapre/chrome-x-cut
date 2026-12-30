@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>图片图库 · Social Photo Saver</title>
+  <title>媒体图库 · Social Photo Saver</title>
   <link rel="stylesheet" href="gallery.css">
   <script src="url-utils.js" defer></script>
   <script src="gallery-store.js" defer></script>
@@ -14,7 +14,7 @@
   <main>
     <header class="page-heading">
       <div>
-        <h1>图片图库</h1>
+        <h1>媒体图库</h1>
         <p id="result" class="result" role="status"></p>
       </div>
       <div class="gallery-filters">
@@ -34,7 +34,7 @@
       </div>
     </header>
     <p id="notice" class="notice" role="status" hidden></p>
-    <div id="gallery" aria-label="已保存图片"></div>
+    <div id="gallery" aria-label="已保存的图片和视频"></div>
     <div id="empty" class="empty" hidden>
       <h2 id="emptyTitle"></h2>
       <p id="emptyText"></p>
@@ -44,7 +44,7 @@
   </main>
 
   <dialog id="preview" aria-labelledby="previewTitle">
-    <h2 id="previewTitle" class="sr-only">图片预览</h2>
+    <h2 id="previewTitle" class="sr-only">媒体预览</h2>
     <img id="previewAtmosphere" class="preview-atmosphere" alt="" aria-hidden="true" hidden>
     <div id="previewStage" class="preview-stage">
       <button id="togglePreviewControls" class="preview-photo" type="button" aria-label="隐藏预览控件">
@@ -59,10 +59,10 @@
           <button id="closePreview" class="glass close-button" type="button" aria-label="关闭预览" autofocus><span class="close-icon" aria-hidden="true"></span></button>
         </div>
       </header>
-      <nav class="glass preview-dock" aria-label="图片切换">
-        <button id="prev" type="button" aria-label="上一张"><span class="arrow-icon" aria-hidden="true"></span></button>
+      <nav class="glass preview-dock" aria-label="媒体切换">
+        <button id="prev" type="button" aria-label="上一项"><span class="arrow-icon" aria-hidden="true"></span></button>
         <span id="previewPosition" class="preview-position" role="status"></span>
-        <button id="next" type="button" aria-label="下一张"><span class="arrow-icon" aria-hidden="true"></span></button>
+        <button id="next" type="button" aria-label="下一项"><span class="arrow-icon" aria-hidden="true"></span></button>
       </nav>
     </div>
   </dialog>

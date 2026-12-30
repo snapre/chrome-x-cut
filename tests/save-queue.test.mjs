@@ -24,6 +24,9 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
   let alarm;
   const imports = [];
   const notices = [];
+  const session = {};
+  const waits = [];
+  const resumed = [];
   const downloads = new Map();
   const changed = event();
   const options = { mode, subdirectory: "X Images", albumId: "first", albumName: "First" };
@@ -43,6 +46,10 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
         return id;
       },
       search: async ({ id }) => downloads.has(id) ? [downloads.get(id)] : [],
+      resume: async (id) => {
+        resumed.push(id);
+        downloads.get(id).state = "in_progress";
+      },
       onChanged: changed,
       onErased: event()
     },
@@ -56,13 +63,17 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
           onDisconnect: event(),
           disconnect: () => {},
           postMessage: (payload) => {
-            imports.push({ payload, reply: (result) => port.onMessage.emit(result) });
+            imports.push({ payload, reply: (result) => port.onMessage.emit(result), interrupt: () => port.onDisconnect.emit() });
           }
         };
         return port;
       }
     },
     storage: {
+      session: {
+        set: async (items) => Object.assign(session, structuredClone(items)),
+        remove: async (key) => { delete session[key]; }
+      },
       sync: {
         get: async (_keys, callback) => {
           if (callback) return callback({ optionsSchemaVersion: 5 });
@@ -85,12 +96,18 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
     crypto: { randomUUID },
     URL,
     console,
-    setTimeout: (...args) => setTimeout(...args).unref(),
+    setTimeout: (fn, ms) => {
+      if (ms <= 4000) return waits.push({ fn, ms });
+      return setTimeout(fn, ms).unref();
+    },
     clearTimeout
   });
   return {
     jobs: () => jobs,
+    progress: () => session.cutProgress,
     storage: chrome.storage,
+    contextClick: chrome.contextMenus.onClicked.emit,
+    tabs: chrome.tabs,
     enqueue: (id) => api.enqueuePhoto(photoUrl(id), pageUrl, origin),
     enqueuePhoto: api.enqueuePhoto,
     savePhotos: (photos, libraryOnly = false) => new Promise((resolve) => {
@@ -99,6 +116,12 @@ function startWorker(stored = [], mode = "photos", { archive = async () => {}, h
     }),
     retry: api.retryPhoto,
     retryFailed: api.retryFailedPhotos,
+    waits,
+    resumed,
+    interruptDownload(id, error, canResume = false) {
+      Object.assign(downloads.get(id), { state: "interrupted", error, canResume });
+      changed.emit({ id, state: { current: "interrupted" } });
+    },
     completeDownload(id) {
       downloads.get(id).state = "complete";
       changed.emit({ id, state: { current: "complete" } });
@@ -436,4 +459,246 @@ test("saving a 101st photo archives the oldest success before trimming the popup
   assert.equal(worker.jobs().length, 100);
   assert.equal(worker.jobs().some((job) => job.id === "saved-0"), false);
   assert.equal((await worker.enqueue("old-0")).message, "已保存过");
+});
+
+const video = {
+  kind: "video", pageUrl,
+  srcUrl: "https://video.twimg.com/ext_tw_video/1900/pu/vid/1280x720/clip.mp4?tag=1",
+  poster: "https://pbs.twimg.com/ext_tw_video_thumb/1900/pu/img/cover.jpg"
+};
+
+test("native progress belongs to the running attempt and never completes or rewrites a job", async () => {
+  const worker = startWorker();
+  await worker.savePhotos([video, { srcUrl: photoUrl("next"), pageUrl }]);
+  await waitFor(() => worker.imports.length === 1);
+  const { reply, payload } = worker.imports[0];
+  assert.equal(payload.reportProgress, true);
+  const before = worker.jobs();
+  const { id: jobId, startedAt } = before[0];
+  reply({ type: "progress", stage: "retrying", attempt: 1, delay: 1 });
+  assert.equal(worker.progress().attempt, 1);
+  reply({ type: "progress", stage: "downloading", completed: 29, total: 100, unit: "bytes", url: "unused" });
+  assert.deepEqual(worker.progress(), { jobId, startedAt, stage: "downloading", completed: 29, total: 100, unit: "bytes" });
+  reply({ type: "progress", stage: "downloading", completed: 100, total: 100, unit: "bytes" });
+  reply({ type: "progress", stage: "merging" });
+  assert.equal(worker.progress().stage, "merging");
+  reply({ type: "progress", stage: "importing", sizeBytes: 100 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(worker.progress().stage, "importing");
+  assert.equal(worker.progress().sizeBytes, 100);
+  assert.equal(worker.jobs(), before);
+  assert.equal(worker.notices.length, 0);
+  assert.equal(worker.imports.length, 1);
+  reply({ ok: true, imported: true, sizeBytes: 100 });
+  await waitFor(() => worker.imports.length === 2);
+  assert.equal(worker.jobs()[0].status, "success");
+  assert.equal(worker.jobs()[0].autoRetries, 1);
+  assert.equal(worker.jobs()[0].sizeBytes, 100);
+  assert.equal(worker.progress(), undefined);
+  worker.imports[1].reply({ type: "progress", stage: "downloading", unit: "bytes", completed: 2048 });
+  assert.equal(worker.progress().jobId, worker.jobs()[1].id);
+  worker.imports[1].interrupt();
+  await waitFor(() => worker.jobs()[1].status === "uncertain");
+  assert.equal(worker.progress(), undefined);
+  assert.equal(worker.notices.length, 1);
+});
+
+test("right-clicking a video cover delegates to the clicked frame without also saving the image", async () => {
+  const worker = startWorker();
+  const messages = [];
+  worker.tabs.sendMessage = async (_, message, target) => {
+    messages.push({ message, target });
+    return messages.length === 1;
+  };
+  const info = { menuItemId: "save-social-original-photo", srcUrl: photoUrl("cover"), pageUrl, frameId: 5 };
+  const tab = { id: origin.tabId, url: pageUrl };
+  worker.contextClick(info, tab);
+  worker.contextClick({ ...info, srcUrl: photoUrl("real-photo") }, tab);
+  await waitFor(() => worker.imports.length === 1);
+  assert.equal(messages[0].target.frameId, 5);
+  assert.equal(messages[0].message.type, "X_SAVE_CONTEXT_VIDEO");
+  assert.equal(messages[0].message.onlyIfVideo, true);
+  assert.equal(worker.jobs().length, 1);
+  assert.match(worker.imports[0].payload.url, /real-photo/);
+  worker.imports[0].reply({ ok: true, imported: true });
+});
+
+test("a completed browser download returning an error page is not a successful video save", async () => {
+  const worker = startWorker([], "download");
+  await worker.savePhotos([video]);
+  await waitFor(() => worker.downloads.has(1));
+  worker.downloads.get(1).mime = "text/html";
+  worker.completeDownload(1);
+  await waitFor(() => worker.jobs()[0].status === "failed");
+  assert.match(worker.jobs()[0].error, /有效视频/);
+  assert.equal(worker.notices.length, 0);
+});
+
+test("a mixed batch keeps its order, skips duplicate clips, and remembers the video ID after deleting its URL", async () => {
+  const worker = startWorker([], "download");
+  const alternate = { ...video, srcUrl: video.srcUrl.replace("1280x720/clip.mp4", "320x180/small.mp4") };
+  const result = await worker.savePhotos([{ srcUrl: photoUrl("before"), pageUrl }, video, alternate,
+    { srcUrl: photoUrl("after"), pageUrl }]);
+  assert.equal(result.results[2].duplicate, true);
+  for (const [i, file] of ["before.jpg", "1900.mp4", "after.jpg"].entries()) {
+    const id = i + 1;
+    await waitFor(() => worker.downloads.has(id));
+    const { config } = worker.downloads.get(id);
+    assert.equal(config.filename, "X-Images/x-123-" + file);
+    if (id === 2) assert.equal(config.url, video.srcUrl);
+    worker.completeDownload(id);
+  }
+  await waitFor(() => worker.notices.length === 3);
+  const saved = worker.jobs()[1];
+  assert.equal(saved.kind, "video");
+  assert.equal(saved.thumbnail, video.poster);
+  assert.equal(saved.mediaKey, "video:x:1900");
+  assert.equal(saved.url, undefined);
+  assert.equal(worker.notices[1].message.result.kind, "video");
+  const repeated = await worker.savePhotos([{ ...video, srcUrl: "https://video.twimg.com/ext_tw_video/1900/pu/pl/master.m3u8" }], true);
+  assert.equal(repeated.results[0].message, "已保存过");
+  assert.equal(worker.imports.length, 0);
+});
+
+test("video library-only bypasses the selected album and never loads an untrusted thumbnail", async () => {
+  const worker = startWorker();
+  await worker.savePhotos([{ ...video, poster: "https://example.test/cover.jpg" }], true);
+  await waitFor(() => worker.imports.length === 1);
+  const { payload, reply } = worker.imports[0];
+  assert.equal(payload.kind, "video");
+  assert.equal(payload.url, video.srcUrl);
+  assert.equal(payload.albumId, "");
+  assert.equal(worker.jobs()[0].thumbnail, "");
+  reply({ ok: true, imported: true });
+  await waitFor(() => worker.notices.length === 1);
+  assert.equal(worker.options.albumId, "first");
+  const archived = startWorker([], "photos", { hasSaved: async (key) => key === "video:x:1900" });
+  assert.equal((await archived.savePhotos([video])).results[0].message, "已保存过");
+});
+
+test("download-only HLS uses the native merger, never Chrome's raw playlist download", async () => {
+  const worker = startWorker([], "download");
+  const srcUrl = "https://video.bsky.app/watch/did%3Aplc%3Aabc/baf123/playlist.m3u8";
+  await worker.savePhotos([{ kind: "video", srcUrl, pageUrl: "https://bsky.app/profile/abc/post/123" }]);
+  await waitFor(() => worker.imports.length === 1);
+  const { payload, reply } = worker.imports[0];
+  assert.equal(payload.action, "downloadVideo");
+  assert.equal(payload.kind, "video");
+  assert.equal(payload.filename, "bsky-123-baf123.mp4");
+  assert.equal(payload.subdirectory, "X-Images");
+  assert.equal(payload.url, srcUrl);
+  reply({ type: "progress", stage: "downloading", unit: "segments", completed: 2, total: 5, downloadedBytes: 4096 });
+  assert.equal(worker.progress().unit, "segments");
+  assert.equal(worker.progress().completed, 2);
+  assert.equal(worker.progress().downloadedBytes, 4096);
+  assert.equal(worker.downloads.size, 0);
+  reply({ ok: true, downloaded: true, imported: false, sizeBytes: 9391 });
+  await waitFor(() => worker.notices.length === 1);
+  assert.equal(worker.jobs()[0].status, "success");
+  assert.equal(worker.jobs()[0].sizeBytes, 9391);
+});
+
+test("single video buttons preserve selected album and retry after a failed import", async () => {
+  const worker = startWorker();
+  const result = await worker.enqueuePhoto(video.srcUrl, pageUrl, origin, { video });
+  await waitFor(() => worker.imports.length === 1);
+  assert.equal(worker.imports[0].payload.albumId, "first");
+  worker.imports[0].reply({ ok: false, error: "Video download failed: HTTP 403" });
+  await waitFor(() => worker.jobs()[0].status === "failed");
+  assert.match(worker.jobs()[0].error, /视频链接/);
+  await worker.retry(result.jobId);
+  await waitFor(() => worker.imports.length === 2);
+  assert.equal(worker.imports[1].payload.url, video.srcUrl);
+  worker.imports[1].reply({ ok: true, imported: true });
+  await waitFor(() => worker.notices.length === 1);
+});
+
+test("Chrome retries one transfer with 1/2/4s delays, keeps the queue order and stops after three", async () => {
+  const worker = startWorker([], "download");
+  const { jobId } = await worker.enqueue("retry");
+  await worker.enqueue("next");
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await waitFor(() => worker.jobs()[0].downloadId === attempt);
+    worker.interruptDownload(attempt, "NETWORK_TIMEOUT");
+    await waitFor(() => worker.waits.length === attempt);
+    const { ms, fn } = worker.waits[attempt - 1];
+    const expected = 1000 * 2 ** (attempt - 1);
+    assert.ok(ms <= expected && ms >= expected - 150);
+    assert.equal(worker.jobs()[0].id, jobId);
+    assert.equal(worker.jobs()[0].autoRetries, attempt);
+    assert.equal(worker.jobs()[1].status, "queued");
+    assert.equal((await worker.enqueue("retry")).message, "已在队列中");
+    assert.equal(worker.downloads.size, attempt);
+    assert.equal(worker.notices.length, 0);
+    fn();
+  }
+  await waitFor(() => worker.jobs()[0].downloadId === 4);
+  worker.interruptDownload(4, "NETWORK_DISCONNECTED");
+  await waitFor(() => worker.jobs()[1].downloadId === 5);
+  assert.equal(worker.jobs()[0].status, "failed");
+  assert.equal(worker.jobs()[0].retryAt, undefined);
+  assert.equal(worker.waits.length, 3);
+  assert.match(worker.downloads.get(5).config.url, /next/);
+  await worker.retry(jobId, false);
+  assert.equal(worker.jobs()[1].autoRetries, undefined);
+  assert.equal(worker.jobs()[1].retries, 1);
+});
+
+test("a resumable interruption reuses the download and records the file size once", async () => {
+  const worker = startWorker([], "download");
+  await worker.savePhotos([video]);
+  await waitFor(() => worker.jobs()[0].downloadId === 1);
+  worker.interruptDownload(1, "NETWORK_FAILED", true);
+  await waitFor(() => worker.waits.length === 1);
+  worker.waits[0].fn();
+  await waitFor(() => worker.resumed.length === 1);
+  assert.deepEqual(worker.resumed, [1]);
+  Object.assign(worker.downloads.get(1), { fileSize: 987654, bytesReceived: 1234, totalBytes: 1234 });
+  worker.completeDownload(1);
+  await waitFor(() => worker.notices.length);
+  assert.equal(worker.jobs()[0].sizeBytes, 987654);
+  assert.equal(worker.jobs()[0].autoRetries, 1);
+  assert.equal(worker.notices.length, 1);
+  assert.equal(worker.downloads.size, 1);
+});
+
+test("no automatic download on cancellation, permanent failures or manual resumption", async () => {
+  const worker = startWorker([], "download");
+  const reasons = ["USER_CANCELED", "FILE_NO_SPACE", "SERVER_FORBIDDEN", "SERVER_CERT_PROBLEM", "FILE_TOO_LARGE"];
+  for (const [i, reason] of reasons.entries()) {
+    await worker.enqueue(reason);
+    await waitFor(() => worker.jobs()[i].downloadId === i + 1);
+    worker.interruptDownload(i + 1, reason);
+    await waitFor(() => worker.jobs()[i].status === "failed");
+  }
+  assert.equal(worker.waits.length, 0);
+  await worker.enqueue("manual");
+  const id = reasons.length + 1;
+  await waitFor(() => worker.jobs().at(-1).downloadId === id);
+  worker.interruptDownload(id, "NETWORK_SERVER_DOWN");
+  await waitFor(() => worker.waits.length === 1);
+  Object.assign(worker.downloads.get(id), { fileSize: -1, bytesReceived: 4242 });
+  worker.completeDownload(id);
+  worker.waits[0].fn();
+  await waitFor(() => worker.notices.length);
+  assert.equal(worker.downloads.size, id);
+  assert.equal(worker.jobs().at(-1).sizeBytes, 4242);
+});
+
+test("the native helper owns transient retries, even when the final failure is curl 35", async () => {
+  const worker = startWorker();
+  await worker.savePhotos([video]);
+  await waitFor(() => worker.imports.length === 1);
+  const { reply } = worker.imports[0];
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    reply({ type: "progress", stage: "retrying", attempt, delay: 2 ** (attempt - 1) });
+    assert.equal(worker.progress().attempt, attempt);
+  }
+  reply({ ok: false, error: "Video download failed (curl exit 35)." });
+  await waitFor(() => worker.jobs()[0].status === "failed");
+  assert.equal(worker.jobs()[0].autoRetries, 3);
+  assert.match(worker.jobs()[0].error, /安全连接/);
+  assert.equal(worker.jobs()[0].sizeBytes, undefined);
+  assert.equal(worker.imports.length, 1);
+  assert.equal(worker.waits.length, 0);
 });

@@ -84,6 +84,7 @@ class CurlDownloadTests(unittest.TestCase):
                 mock.patch.object(HOST, "import_into_photos", side_effect=import_photo) as photos:
             result = HOST.handle_message({"url": self.url, "albumId": "album-id"})
         self.assertTrue(result["imported"])
+        self.assertEqual(result["sizeBytes"], len(body))
         photos.assert_called_once()
         command = curl.call_args.args[0]
         self.assertEqual(command[:2], ["/usr/bin/curl", "--disable"])
@@ -101,7 +102,7 @@ class CurlDownloadTests(unittest.TestCase):
                 directory = Path(temp)
                 target = directory / "existing.jpg"
                 target.write_bytes(b"existing file")
-                with mock.patch.object(HOST, "TARGET_DIR", directory), \
+                with mock.patch.object(HOST, "TARGET_DIR", directory), mock.patch.object(HOST.time, "sleep"), \
                         mock.patch.object(HOST.subprocess, "run", side_effect=response), \
                         mock.patch.object(HOST, "import_into_photos") as photos:
                     with self.assertRaisesRegex(RuntimeError, error):
@@ -109,6 +110,21 @@ class CurlDownloadTests(unittest.TestCase):
                 photos.assert_not_called()
                 self.assertEqual(target.read_bytes(), b"existing file")
                 self.assertEqual(list(directory.iterdir()), [target])
+
+    def test_retry_only_follows_the_failed_hop_and_does_not_retry_import(self):
+        target = "https://pbs.twimg.com/media/redirected.jpg"
+        replies = iter([self.curl_response(b"", status="302", redirect=target),
+                        self.curl_response(b"", status="000", exit_code=35),
+                        self.curl_response(b"photo")])
+        with mock.patch.object(HOST.subprocess, "run", side_effect=lambda cmd, **kw: next(replies)(cmd)) as curl, \
+                mock.patch.object(HOST.time, "sleep") as sleep, mock.patch.object(HOST, "send_message") as send, \
+                mock.patch.object(HOST, "import_into_photos", return_value={"ok": False, "error": "failed"}) as photos:
+            result = HOST.handle_message({"url": self.url})
+        self.assertFalse(result["ok"])
+        self.assertEqual([call.args[0][-1] for call in curl.call_args_list], [self.url, target, target])
+        sleep.assert_called_once_with(1)
+        photos.assert_called_once()
+        send.assert_not_called()
 
     def test_redirect_is_checked_before_requesting_target(self):
         response = self.curl_response(b"", status="302", redirect="https://example.com/photo.jpg")

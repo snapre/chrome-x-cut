@@ -162,6 +162,34 @@
         padding: 0;
       }
 
+      .history-meta, .history-transfer {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .history-details {
+        overflow-wrap: anywhere;
+      }
+
+      .history-size {
+        color: color-mix(in srgb, CanvasText 70%, transparent);
+        flex: none;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        margin-left: auto;
+        white-space: nowrap;
+      }
+
+      .history-transfer {
+        margin-top: 5px;
+      }
+
+      .history-transfer .history-size:empty {
+        display: none;
+      }
+
       .history-row {
         align-items: start;
         border-top: 1px solid color-mix(in srgb, CanvasText 12%, transparent);
@@ -181,6 +209,16 @@
         place-items: center;
         position: relative;
         width: 40px;
+      }
+
+      .preview.is-video::after {
+        background: #0009;
+        border-radius: 50%;
+        color: white;
+        content: "▶";
+        font-size: 10px;
+        padding: 3px 4px 3px 5px;
+        position: absolute;
       }
 
       .preview img {
@@ -213,6 +251,53 @@
         font-size: 11px;
         font-weight: 600;
         padding-right: 3px;
+      }
+
+      .history-state[data-state="saving"] {
+        color: light-dark(#096daa, #8cd0ff);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .history-progress {
+        --fill: light-dark(#1d9bf0, #63bdff);
+        appearance: none;
+        background-color: color-mix(in srgb, CanvasText 10%, transparent);
+        border: none;
+        border-radius: 4px;
+        display: block;
+        height: 4px;
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        width: 100%;
+      }
+
+      .history-progress::-webkit-progress-bar {
+        background: transparent;
+      }
+
+      .history-progress::-webkit-progress-value {
+        background: var(--fill);
+        border-radius: inherit;
+        transition: width 180ms ease-out;
+      }
+
+      .history-progress:indeterminate {
+        background-image: linear-gradient(var(--fill), var(--fill));
+        background-position: center;
+        background-repeat: no-repeat;
+        background-size: 32% 100%;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .history-progress:indeterminate {
+          animation: progress-sweep 1.3s ease-in-out infinite alternate;
+        }
+      }
+
+      @keyframes progress-sweep {
+        from { background-position: left; }
+        to { background-position: right; }
       }
 
       .history-state[data-state="success"] {
@@ -259,11 +344,11 @@
   <body>
     <header class="popup-header">
       <h1>Social Photo Saver</h1>
-      <a class="gallery-link" href="gallery.html" target="_blank" rel="noopener">图片图库 <span aria-hidden="true">↗</span></a>
+      <a class="gallery-link" href="gallery.html" target="_blank" rel="noopener">媒体图库 <span aria-hidden="true">↗</span></a>
     </header>
     <button class="primary" id="save" type="button">
       <span id="saveIcon" aria-hidden="true">↓</span>
-      <span id="saveLabel" aria-live="polite">保存当前原图</span>
+      <span id="saveLabel" aria-live="polite">保存当前图片或视频</span>
     </button>
 
     <p class="status" id="status" role="status"></p>
@@ -304,8 +389,9 @@
         <span>导入 Photos 后保留本地文件</span>
       </label>
 
-      <p class="field-hint">Photos app 需要安装本机助手。</p>
+      <p class="field-hint">导入「照片」或合并分段视频需要本机助手。</p>
     </details>
+    <script src="url-utils.js"></script>
     <script src="shutter-sound.js"></script>
     <script src="popup.js"></script>
   </body>

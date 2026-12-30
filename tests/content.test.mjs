@@ -44,6 +44,8 @@ test("only completed saves on the visible source page share a short success noti
   assert.equal(notice.textContent, "已保存");
   receive(saved);
   assert.equal(notice.textContent, "已保存 2 张");
+  receive({ ...saved, result: { ok: true, kind: "video" } });
+  assert.equal(notice.textContent, "已保存 3 项");
   assert.equal(nodes.size, 1);
   assert.equal(timers.size, 1);
   const [[expire, delay]] = timers;
@@ -52,4 +54,6 @@ test("only completed saves on the visible source page share a short success noti
   assert.equal(nodes.size, 0);
   receive(saved);
   assert.equal(nodes.get("x-photo-saver-success").textContent, "已保存");
+  receive(saved);
+  assert.equal(nodes.get("x-photo-saver-success").textContent, "已保存 2 张");
 });

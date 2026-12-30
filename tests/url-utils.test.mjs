@@ -4,6 +4,13 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const utils = require("../src/url-utils.js");
 
+assert.equal(utils.formatBytes(0), "0 B");
+assert.equal(utils.formatBytes(1023), "1023 B");
+assert.equal(utils.formatBytes(1024), "1.0 KB");
+assert.equal(utils.formatBytes(1.5 * 1024 ** 2), "1.5 MB");
+assert.equal(utils.formatBytes(4 * 1024 ** 3), "4.0 GB");
+for (const invalid of [undefined, null, -1, Infinity, "32"]) assert.equal(utils.formatBytes(invalid), "");
+
 {
   const post = "https://bsky.app/profile/bsky.app/post/3n2m24be4e223";
   const cid = "bafkreiau3zyexluy3ri4q4az2fiiagzsmn5x4drfv2pttv7z4bzxd7nopu";

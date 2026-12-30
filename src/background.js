@@ -2,6 +2,7 @@ importScripts("url-utils.js", "gallery-store.js", "save-queue.js");
 
 const HOST_NAME = "com.codex.x_photo_saver";
 const MENU_ID = "save-social-original-photo";
+const VIDEO_MENU_ID = "save-social-video";
 const OPTIONS_SCHEMA_VERSION = 5;
 const DEFAULT_OPTIONS = {
   mode: "photos",
@@ -14,35 +15,38 @@ const DEFAULT_OPTIONS = {
 
 chrome.runtime.onInstalled.addListener(() => {
   migrateOptions();
-  chrome.contextMenus.removeAll(() => chrome.contextMenus.create({
-    id: MENU_ID,
-    title: "Save original social photo",
-    contexts: ["image"],
-    documentUrlPatterns: [
-      "https://x.com/*",
-      "https://twitter.com/*",
-      "https://bsky.app/*",
-      "https://threads.com/*",
-      "https://*.threads.com/*",
-      "https://threads.net/*",
-      "https://*.threads.net/*",
-      "https://instagram.com/*",
-      "https://*.instagram.com/*"
-    ],
-    targetUrlPatterns: [
-      "https://pbs.twimg.com/media/*",
-      "https://cdn.bsky.app/img/feed_thumbnail/plain/*",
-      "https://cdn.bsky.app/img/feed_fullsize/plain/*",
-      "https://*.cdninstagram.com/*",
-      "https://*.fbcdn.net/*"
-    ]
-  }));
+  chrome.contextMenus.removeAll(() => {
+    const documentUrlPatterns = chrome.runtime.getManifest().content_scripts[0].matches;
+    chrome.contextMenus.create({
+      id: VIDEO_MENU_ID, title: "Save social video", contexts: ["video"], documentUrlPatterns
+    });
+    chrome.contextMenus.create({
+      id: MENU_ID,
+      title: "Save original social photo",
+      contexts: ["image"],
+      documentUrlPatterns,
+      targetUrlPatterns: [
+        "https://pbs.twimg.com/media/*",
+        "https://cdn.bsky.app/img/feed_thumbnail/plain/*",
+        "https://cdn.bsky.app/img/feed_fullsize/plain/*",
+        "https://*.cdninstagram.com/*",
+        "https://*.fbcdn.net/*"
+      ]
+    });
+  });
 });
 
 chrome.runtime.onStartup.addListener(migrateOptions);
 migrateOptions();
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (tab && [VIDEO_MENU_ID, MENU_ID].includes(info.menuItemId)) {
+    // Resolve both blob players and their paused image overlays in the clicked frame.
+    const handled = await chrome.tabs.sendMessage(tab.id, {
+      type: "X_SAVE_CONTEXT_VIDEO", onlyIfVideo: info.menuItemId === MENU_ID
+    }, { frameId: info.frameId ?? 0 }).catch(() => false);
+    if (handled || info.menuItemId === VIDEO_MENU_ID) return;
+  }
   if (info.menuItemId !== MENU_ID || !info.srcUrl) {
     return;
   }
@@ -77,6 +81,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         documentUrl: sender.url
       } : null;
       const options = { libraryOnly: message.libraryOnly === true };
+      if (message.kind === "video") {
+        options.video = { kind: "video", poster: message.poster, mediaId: message.mediaId, audioUrl: message.audioUrl };
+      }
       request = message.type === "X_SAVE_PHOTOS" ?
         enqueuePhotos(message.photos, origin, options) :
         enqueuePhoto(message.srcUrl, message.pageUrl || sender.url, origin, options);

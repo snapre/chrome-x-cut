@@ -32,7 +32,7 @@ mkdir -p "$MANIFEST_DIR"
 cat > "$MANIFEST_PATH" <<JSON
 {
   "name": "com.codex.x_photo_saver",
-  "description": "Native host for importing social photos into macOS Photos.",
+  "description": "Native host for saving social photos and videos on macOS.",
   "path": "$WRAPPER_PATH",
   "type": "stdio",
   "allowed_origins": [

@@ -51,9 +51,10 @@ const CutGalleryStore = (() => {
       transaction.oncomplete = resolve;
       transaction.onabort = () => reject(transaction.error || new Error("图库写入中断"));
       for (const record of records) {
-        const { id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination } = record;
-        const mediaKey = XPhotoSaverUrlUtils.getMediaKey(thumbnail) || undefined;
-        store.put({ id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination, mediaKey });
+        const { id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination, sizeBytes } = record;
+        const kind = record.kind || "photo";
+        const mediaKey = kind === "video" ? record.mediaKey : XPhotoSaverUrlUtils.getMediaKey(thumbnail) || undefined;
+        store.put({ id, filename, thumbnail, pageUrl, platform, updatedAt, createdAt, destination, mediaKey, kind, sizeBytes });
       }
     });
   }

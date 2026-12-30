@@ -80,3 +80,22 @@ test("Bluesky lightbox resolves its feed group by CID only when unambiguous", ()
   image("two", { owner: {} });
   assert.equal(group(viewer), null);
 });
+
+test("Bluesky associates each blob player with its own watch CID and deduplicates its background cover", () => {
+  const { image, cards } = fixture();
+  const poster = "https://video.bsky.app/watch/did%3Aplc%3Aabc/bafTest/thumbnail.jpg";
+  const cover = Object.assign(image("bg"), { src: "", tagName: "DIV", style: { backgroundImage: 'url("' + poster + '")' } });
+  const player = Object.assign(image("clip"), { tagName: "VIDEO", src: "blob:https://bsky.app/random", poster });
+  const api = runInNewContext(script + "\nCutBskyPhotos", { location, XPhotoSaverUrlUtils });
+  const clip = api.getVideo(player);
+  assert.equal(clip.kind, "video");
+  assert.equal(clip.pageUrl, postUrl);
+  assert.equal(clip.srcUrl, poster.replace("thumbnail.jpg", "playlist.m3u8"));
+  assert.equal(api.getVideo(cover).srcUrl, clip.srcUrl);
+  assert.equal(cards().length, 0);
+  image("still");
+  const [{ group }] = cards();
+  assert.equal(group.count, 2);
+  assert.equal(group.photos[0].kind, "video");
+  assert.equal(group.photos[0].srcUrl, clip.srcUrl);
+});

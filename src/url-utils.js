@@ -71,7 +71,7 @@
       };
     }
 
-    if (url.protocol !== "https:" || !isMetaMediaHost(url.hostname)) {
+    if (url.protocol !== "https:" || !isMetaMediaHost(url.hostname) || /\.(?:mp4|m3u8|m4[sv]|webm)$/i.test(url.pathname)) {
       throw new Error("This is not a supported social media image URL.");
     }
 
@@ -84,10 +84,47 @@
     };
   }
 
-  function getMediaKey(input) {
+  function normalizeVideoUrl(input, pageUrl, mediaId) {
+    const url = new URL(input);
+    const hls = /\.m3u8$/i.test(url.pathname);
+    if (url.protocol !== "https:" || url.port || url.username || url.password ||
+        (!hls && !/\.mp4$/i.test(url.pathname))) throw new Error("不支持这个视频地址。");
+    const source = getPlatformFromPageUrl(pageUrl);
+    let platform;
+    let id;
+    if (url.hostname === "video.twimg.com") {
+      const match = url.pathname.match(/^\/(?:ext_tw_video|amplify_video)\/(\d+)\//) ||
+        url.pathname.match(/^\/tweet_video\/([\w-]+)\.mp4$/);
+      if (!match) throw new Error("无法识别 X 视频。");
+      platform = "x";
+      id = match[1];
+    } else if (url.hostname === "video.bsky.app") {
+      const match = decodeURIComponent(url.pathname).match(/^\/watch\/did:(?:plc|web):[\w.:%-]+\/([a-zA-Z0-9]+)\/playlist\.m3u8$/);
+      if (!match) throw new Error("无法识别 Bluesky 视频。");
+      platform = "bsky";
+      id = match[1];
+    } else if (isMetaMediaHost(url.hostname) && !hls) {
+      platform = source === "threads" ? "threads" : "instagram";
+      id = /^[\w-]{1,100}$/.test(String(mediaId || "")) ? String(mediaId) : extractMetaMediaId(url.pathname);
+      // Byte ranges from the player are not a complete file.
+      for (const param of ["bytestart", "byteend"]) {
+        if (url.searchParams.has(param)) {
+          url.search = url.search.slice(1).split("&").filter((part) => !part.startsWith(param + "=")).join("&");
+        }
+      }
+    } else {
+      throw new Error("视频来源不受支持。");
+    }
+    if (source && source !== platform) throw new Error("视频和帖子来源不匹配。");
+    const keyPlatform = ["instagram", "threads"].includes(platform) ? "meta" : platform;
+    return { url: url.href, platform, mediaId: id, extension: "mp4", hls, mediaKey: "video:" + keyPlatform + ":" + id };
+  }
+
+  function getMediaKey(input, mediaId) {
     try {
       const url = new URL(input);
       if (url.protocol !== "https:") return "";
+      if (/\.(?:mp4|m3u8)$/i.test(url.pathname)) return normalizeVideoUrl(input, "", mediaId).mediaKey;
 
       const bskyPhoto = parseBskyPhoto(url);
       if (bskyPhoto) return `bsky:${bskyPhoto[2]}`;
@@ -233,7 +270,15 @@
     return ["x", "threads", "instagram", "bsky"].includes(normalized) ? normalized : "social";
   }
 
+  function formatBytes(value) {
+    if (!Number.isSafeInteger(value) || value < 0) return "";
+    if (value < 1024) return `${value} B`;
+    const power = Math.min(3, Math.floor(Math.log2(value) / 10));
+    return `${(value / 1024 ** power).toFixed(1)} ${["B", "KB", "MB", "GB"][power]}`;
+  }
+
   const api = {
+    formatBytes,
     getMediaKey,
     getPlatformFromPageUrl,
     getPostIdFromPageUrl,
@@ -241,6 +286,7 @@
     getMediaImageQualityScore,
     makeImageFilename,
     normalizeMediaImageUrl,
+    normalizeVideoUrl,
     normalizeTwitterImageUrl,
     sanitizeFilenamePart,
     sortMediaImageUrlsByQuality

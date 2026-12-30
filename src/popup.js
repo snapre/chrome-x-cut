@@ -27,6 +27,7 @@
   const retryFailedButton = document.getElementById("retryFailed");
   const emptyHistory = document.getElementById("emptyHistory");
   const queueKey = "cutJobs";
+  const { formatBytes } = XPhotoSaverUrlUtils;
   const statusLabels = {
     queued: "排队中",
     saving: "保存中",
@@ -44,6 +45,9 @@
   let albumsLoaded = false;
   let loadingAlbums = false;
   let saveFeedbackTimer = 0;
+  let nativeProgress;
+  let progressView;
+  let downloadTimer;
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === "local" && changes[queueKey]) {
@@ -54,8 +58,19 @@
     if (area === "sync") {
       updateHistoryOptions();
     }
+    if (area === "session" && changes.cutProgress) {
+      nativeProgress = changes.cutProgress.newValue || null;
+      showNativeProgress();
+    }
   });
   restoreOptions();
+  chrome.storage.session.get("cutProgress").then(({ cutProgress }) => {
+    // A newer progress event may already have arrived while opening the popup.
+    if (nativeProgress === undefined) {
+      nativeProgress = cutProgress || null;
+      showNativeProgress();
+    }
+  }).catch(console.error);
   chrome.storage.local.get({ [queueKey]: [] }).then((stored) => {
     if (!loadedJobs) {
       jobs = stored[queueKey];
@@ -199,7 +214,7 @@
 
       const response = await sendTabMessage(tab.id, { type: "X_GET_AND_SAVE" });
       if (!response || !response.ok) {
-        throw new Error((response && response.error) || "没有找到当前图片。");
+        throw new Error((response && response.error) || "没有找到当前图片或视频。");
       }
 
       setSaveFeedback(response.duplicate ? response.message : "已加入队列", true);
@@ -215,7 +230,7 @@
     }
   }
 
-  function setSaveFeedback(label = "保存当前原图", queued = false) {
+  function setSaveFeedback(label = "保存当前图片或视频", queued = false) {
     saveButton.classList.toggle("is-queued", queued);
     saveIcon.textContent = queued ? "✓" : "↓";
     saveLabel.textContent = label;
@@ -231,15 +246,18 @@
   }
 
   function renderHistory() {
+    window.clearTimeout(downloadTimer);
+    progressView = null;
     const pending = jobs.filter((job) => job.status === "queued" || job.status === "saving").length;
     const issues = jobs.filter((job) => job.status === "failed" || job.status === "uncertain").length;
     const summary = [];
-    if (pending) summary.push(`${pending} 张待保存`);
-    if (issues) summary.push(`${issues} 张待处理`);
+    if (pending) summary.push(`${pending} 项待保存`);
+    if (issues) summary.push(`${issues} 项待处理`);
     historySummary.textContent = summary.join(" · ");
     retryFailedButton.hidden = !jobs.some((job) => job.status === "failed");
     emptyHistory.hidden = jobs.length > 0;
-    const sorted = [...jobs].sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+    const sorted = [...jobs].sort((a, b) => Number(b.status === "saving") - Number(a.status === "saving") ||
+      b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
     history.replaceChildren(...sorted.map(createHistoryRow));
   }
 
@@ -253,8 +271,8 @@
       }
 
       const messages = [];
-      if (result.retriedCount) messages.push(`已将 ${result.retriedCount} 张重新加入队列`);
-      if (result.skippedCount) messages.push(`${result.skippedCount} 张已有保存记录或任务，已跳过`);
+      if (result.retriedCount) messages.push(`已将 ${result.retriedCount} 项重新加入队列`);
+      if (result.skippedCount) messages.push(`${result.skippedCount} 项已有保存记录或任务，已跳过`);
       setStatus(messages.length ? `${messages.join("，")}。` : "没有可重试的失败记录。");
     } catch (error) {
       setStatus(error.message, true);
@@ -268,7 +286,7 @@
     row.className = "history-row";
 
     const preview = document.createElement("div");
-    preview.className = "preview";
+    preview.className = job.kind === "video" ? "preview is-video" : "preview";
     preview.setAttribute("aria-hidden", "true");
     preview.textContent = platformLabels[job.platform] || "";
     if (job.thumbnail) {
@@ -305,9 +323,42 @@
       job.destination.albumName || "Photos 图库" :
       `下载目录 / ${job.destination.subdirectory}`;
     const details = [platformLabels[job.platform], timeFormat.format(job.createdAt), destination];
-    if (job.retries) details.push(`重试 ${job.retries} 次`);
-    meta.textContent = details.join(" · ");
+    if (job.retries) details.push(`手动重试 ${job.retries} 次`);
+    if (job.autoRetries && job.status !== "saving") {
+      details.push(job.hls ? "已自动重试" : `自动重试 ${job.autoRetries} 次`);
+    }
+    const description = document.createElement("span");
+    description.className = "history-details";
+    description.textContent = details.join(" · ");
+    meta.appendChild(description);
+    if (job.sizeBytes > 0) {
+      const size = document.createElement("span");
+      size.className = "history-size";
+      size.textContent = formatBytes(job.sizeBytes);
+      size.title = `${job.sizeBytes.toLocaleString()} 字节`;
+      meta.appendChild(size);
+    }
     info.append(heading, meta);
+
+    if (job.status === "saving") {
+      const bar = document.createElement("progress");
+      bar.className = "history-progress";
+      bar.setAttribute("aria-label", "保存进度");
+      const transfer = document.createElement("div");
+      transfer.className = "history-transfer";
+      const size = document.createElement("span");
+      size.className = "history-size";
+      transfer.append(bar, size);
+      info.appendChild(transfer);
+      progressView = { job, state, bar, size };
+      if (job.retryAt) {
+        updateProgress(progressView, { stage: "retrying", attempt: job.autoRetries });
+      } else if (Number.isInteger(job.downloadId)) {
+        pollDownload(progressView);
+      } else {
+        showNativeProgress();
+      }
+    }
 
     if (job.error) {
       const error = document.createElement("p");
@@ -332,6 +383,56 @@
 
     row.append(preview, info);
     return row;
+  }
+
+  function showNativeProgress() {
+    const job = progressView?.job;
+    if (!job || !nativeProgress || nativeProgress.jobId !== job.id || nativeProgress.startedAt !== job.startedAt) return;
+    updateProgress(progressView, nativeProgress);
+  }
+
+  // Read byte counts only while this popup is showing a Chrome download.
+  async function pollDownload(view) {
+    try {
+      const [item] = await chrome.downloads.search({ id: view.job.downloadId });
+      if (view !== progressView || !item || item.state !== "in_progress") return;
+      updateProgress(view, {
+        stage: item.paused ? "paused" : "downloading", unit: "bytes",
+        completed: item.bytesReceived, total: item.totalBytes
+      });
+    } catch {
+      // A failed sample must not change the queue's authoritative save status.
+    }
+    if (view === progressView) downloadTimer = window.setTimeout(() => pollDownload(view), 400);
+  }
+
+  function updateProgress({ bar, state, size }, progress) {
+    const { stage, completed, total, unit, attempt, downloadedBytes, sizeBytes } = progress;
+    const label = stage === "retrying" ? `自动重试 ${attempt}/3` :
+      { downloading: "下载中", paused: "已暂停", merging: "合并中", importing: "导入中" }[stage];
+    const measured = ["downloading", "paused", "retrying"].includes(stage) && Number.isFinite(completed) && completed >= 0;
+    let text = label;
+    let detail = "";
+    let amount = "";
+    if (measured && Number.isFinite(total) && total > 0 && completed <= total) {
+      const percent = Math.floor(completed * 100 / total);
+      bar.max = total;
+      bar.value = completed;
+      if (stage !== "retrying") text += ` ${percent}%`;
+      if (unit === "segments") detail = `${completed} / ${total} 个分段`;
+      else amount = `${formatBytes(completed)} / ${formatBytes(total)}`;
+    } else {
+      bar.removeAttribute("value");
+      if (measured && completed && unit === "bytes") amount = `已下载 ${formatBytes(completed)}`;
+    }
+    if (downloadedBytes > 0) amount = `已下载 ${formatBytes(downloadedBytes)}`;
+    if (sizeBytes > 0) amount = formatBytes(sizeBytes);
+    size.textContent = amount;
+    detail = [detail, amount].filter(Boolean).join(" · ");
+    state.textContent = text;
+    bar.title = detail || text;
+    bar.setAttribute("aria-label", label);
+    bar.setAttribute("aria-valuetext", detail ? text + "，" + detail : text);
   }
 
   function makeRetryButton(job, useCurrentDestination) {
@@ -367,7 +468,7 @@
       chrome.tabs.sendMessage(tabId, message, (response) => {
         const error = chrome.runtime.lastError;
         if (error) {
-          reject(new Error("请先打开 X、Threads、Instagram 或 Bluesky 图片页面。"));
+          reject(new Error("请先打开 X、Threads、Instagram 或 Bluesky 帖子。"));
           return;
         }
         resolve(response);
